@@ -580,10 +580,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       promoCode?: string;
     }): Promise<{ accountNumber: string; password: string } | null> => {
       try {
-        const res = await apiFetch('/api/auth/one-click', {
-          method: 'POST',
-          body: JSON.stringify({ country, currency, bonusType, promoCode }),
-        });
+        const doPost = () =>
+          apiFetch('/api/auth/one-click', {
+            method: 'POST',
+            body: JSON.stringify({ country, currency, bonusType, promoCode }),
+          });
+        let res = await doPost();
+        if (res.status >= 502 && res.status <= 504) {
+          await new Promise((r) => setTimeout(r, 350));
+          res = await doPost();
+        }
         const data = (await res.json().catch(() => ({}))) as {
           error?: string;
           token?: string;
@@ -592,7 +598,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           snapshot?: ServerSnapshotPayload;
         };
         if (!res.ok || !data.accountNumber || !data.password) {
-          toast.error(data.error || 'تعذر إنشاء الحساب');
+          toast.error(data.error || `تعذر إنشاء الحساب (${res.status})`);
           return null;
         }
         if (data.token) playerTokenRef.current = data.token;
@@ -623,17 +629,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       currency: string;
     }): Promise<boolean> => {
       try {
-        const res = await apiFetch('/api/auth/register', {
-          method: 'POST',
-          body: JSON.stringify({ mode, username, emailOrPhone, password, country, currency }),
-        });
+        const doPost = () =>
+          apiFetch('/api/auth/register', {
+            method: 'POST',
+            body: JSON.stringify({ mode, username, emailOrPhone, password, country, currency }),
+          });
+        let res = await doPost();
+        if (res.status >= 502 && res.status <= 504) {
+          await new Promise((r) => setTimeout(r, 350));
+          res = await doPost();
+        }
         const data = (await res.json().catch(() => ({}))) as {
           error?: string;
           token?: string;
           snapshot?: ServerSnapshotPayload;
         };
         if (!res.ok || !data.snapshot) {
-          toast.error(data.error || 'تعذر إنشاء الحساب');
+          toast.error(data.error || `تعذر إنشاء الحساب (${res.status})`);
           return false;
         }
         if (data.token) playerTokenRef.current = data.token;

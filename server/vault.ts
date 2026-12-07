@@ -157,8 +157,14 @@ function createEmptyVault(): VaultState {
   };
 }
 
+const TMP_VAULT_DIR = path.join(os.tmpdir(), '1xbet-vault');
+const TMP_VAULT_FILE = path.join(TMP_VAULT_DIR, 'platform.db.enc');
+
+let cachedKeys: { encKey: Buffer; macKey: Buffer } | null = null;
+
 // Derive separate AES-256-GCM and HMAC-SHA256 keys from server secrets (never hardcoded literals)
 function deriveVaultKeys(): { encKey: Buffer; macKey: Buffer } {
+  if (cachedKeys) return cachedKeys;
   const seed =
     process.env.VAULT_SECRET?.trim() ||
     process.env.SESSION_SECRET?.trim() ||
@@ -167,7 +173,8 @@ function deriveVaultKeys(): { encKey: Buffer; macKey: Buffer } {
 
   const encKey = crypto.scryptSync(seed, '1xbet-vault-aes256-salt-v1', 32);
   const macKey = crypto.scryptSync(seed, '1xbet-vault-hmac256-salt-v1', 32);
-  return { encKey, macKey };
+  cachedKeys = { encKey, macKey };
+  return cachedKeys;
 }
 
 interface EncryptedEnvelope {
@@ -179,12 +186,10 @@ interface EncryptedEnvelope {
   hmac: string;
 }
 
-export function loadVault(): VaultState {
+function tryReadVaultFile(filePath: string): VaultState | null {
   try {
-    if (!fs.existsSync(VAULT_FILE)) {
-      return createEmptyVault();
-    }
-    const raw = fs.readFileSync(VAULT_FILE, 'utf8');
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, 'utf8');
     const env = JSON.parse(raw) as Partial<EncryptedEnvelope>;
     if (
       env.v !== 1 ||
@@ -194,7 +199,7 @@ export function loadVault(): VaultState {
       typeof env.ct !== 'string' ||
       typeof env.hmac !== 'string'
     ) {
-      return createEmptyVault();
+      return null;
     }
 
     const { encKey, macKey } = deriveVaultKeys();
@@ -206,7 +211,7 @@ export function loadVault(): VaultState {
     const actualBuf = Buffer.from(env.hmac, 'hex');
     const expectedBuf = Buffer.from(expectedHmac, 'hex');
     if (actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
-      return createEmptyVault();
+      return null;
     }
 
     const decipher = crypto.createDecipheriv(
@@ -233,12 +238,22 @@ export function loadVault(): VaultState {
       transactions: parsed.transactions ?? {},
     };
   } catch {
-    return createEmptyVault();
+    return null;
   }
 }
 
+export function loadVault(): VaultState {
+  return tryReadVaultFile(VAULT_FILE) ?? tryReadVaultFile(TMP_VAULT_FILE) ?? createEmptyVault();
+}
+
+function writeEnvelopeAtomic(dir: string, filePath: string, payload: string): void {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpFile = `${filePath}.tmp.${process.pid}`;
+  fs.writeFileSync(tmpFile, payload, { mode: 0o600 });
+  fs.renameSync(tmpFile, filePath);
+}
+
 export function saveVault(state: VaultState): void {
-  fs.mkdirSync(VAULT_DIR, { recursive: true, mode: 0o700 });
   const { encKey, macKey } = deriveVaultKeys();
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', encKey, iv);
@@ -263,9 +278,16 @@ export function saveVault(state: VaultState): void {
     hmac,
   };
 
-  const tmpFile = `${VAULT_FILE}.tmp.${process.pid}`;
-  fs.writeFileSync(tmpFile, JSON.stringify(envelope), { mode: 0o600 });
-  fs.renameSync(tmpFile, VAULT_FILE);
+  const json = JSON.stringify(envelope);
+  try {
+    writeEnvelopeAtomic(VAULT_DIR, VAULT_FILE, json);
+  } catch {
+    try {
+      writeEnvelopeAtomic(TMP_VAULT_DIR, TMP_VAULT_FILE, json);
+    } catch {
+      // Keep running in-memory if filesystem is completely read-only
+    }
+  }
 }
 
 export function toPublicPlayer(p: StoredPlayerRecord): PublicPlayerView {

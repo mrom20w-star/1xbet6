@@ -205,8 +205,16 @@ function parseCookies(req: Request): Record<string, string> {
   return out;
 }
 
+function isRequestHttps(req: Request): boolean {
+  const proto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return req.secure || proto === 'https';
+}
+
 function setPlayerSessionCookie(req: Request, res: Response, token: string): void {
-  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  const isHttps = isRequestHttps(req);
   const parts = [
     `${PLAYER_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
@@ -218,7 +226,7 @@ function setPlayerSessionCookie(req: Request, res: Response, token: string): voi
 }
 
 function clearPlayerSessionCookie(req: Request, res: Response): void {
-  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  const isHttps = isRequestHttps(req);
   const parts = [
     `${PLAYER_COOKIE_NAME}=`,
     'Path=/',
@@ -276,39 +284,84 @@ function clearFailedAttempts(ip: string): void {
   loginAttempts.delete(ip);
 }
 
-function verifySameOrigin(req: Request, res: Response, next: NextFunction): void {
-  const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
-  if (secFetchSite === 'cross-site') {
-    res.status(403).json({ error: 'Cross-site request blocked' });
-    return;
+function normalizeHost(host: string): string {
+  return host.trim().toLowerCase().replace(/:(80|443)$/, '');
+}
+
+function isTrustedOriginHost(originHostRaw: string, req: Request): boolean {
+  const originHost = normalizeHost(originHostRaw);
+  if (!originHost) return false;
+
+  const candidates = new Set<string>();
+  const rawFwd = String(req.headers['x-forwarded-host'] || '');
+  for (const part of rawFwd.split(',')) {
+    const clean = normalizeHost(part);
+    if (clean) candidates.add(clean);
+  }
+  const rawHost = String(req.headers.host || '');
+  const cleanHost = normalizeHost(rawHost);
+  if (cleanHost) candidates.add(cleanHost);
+
+  const appUrl = process.env.APP_URL?.trim();
+  if (appUrl) {
+    try {
+      candidates.add(normalizeHost(new URL(appUrl).host));
+    } catch {
+      // ignore invalid APP_URL
+    }
   }
 
-  const rawHost = (req.headers['x-forwarded-host'] || req.headers.host || '') as string;
-  const expectedHost = rawHost.split(',')[0].trim().toLowerCase();
+  if (candidates.has(originHost)) return true;
 
+  // Behind Cloud Run / reverse proxies where Host is rewritten to loopback without X-Forwarded-Host
+  const isLoopbackUpstream =
+    !cleanHost ||
+    cleanHost.startsWith('localhost') ||
+    cleanHost.startsWith('127.0.0.1') ||
+    cleanHost.startsWith('0.0.0.0');
+  if (isLoopbackUpstream && originHost.endsWith('.run.app')) {
+    return true;
+  }
+
+  return false;
+}
+
+function verifySameOrigin(req: Request, res: Response, next: NextFunction): void {
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
   const origin = req.headers.origin;
   if (origin) {
     try {
-      const originHost = new URL(origin).host.toLowerCase();
-      if (expectedHost && originHost !== expectedHost) {
+      const originHost = new URL(origin).host;
+      if (!isTrustedOriginHost(originHost, req)) {
         res.status(403).json({ error: 'Cross-origin request blocked' });
         return;
       }
+      next();
+      return;
     } catch {
       res.status(403).json({ error: 'Invalid origin header' });
       return;
     }
-  } else if (req.headers.referer) {
+  }
+
+  if (req.headers.referer) {
     try {
-      const refHost = new URL(req.headers.referer).host.toLowerCase();
-      if (expectedHost && refHost !== expectedHost) {
+      const refHost = new URL(req.headers.referer).host;
+      if (!isTrustedOriginHost(refHost, req)) {
         res.status(403).json({ error: 'Cross-origin referer blocked' });
         return;
       }
+      next();
+      return;
     } catch {
       res.status(403).json({ error: 'Invalid referer header' });
       return;
     }
+  }
+
+  if (secFetchSite === 'cross-site') {
+    res.status(403).json({ error: 'Cross-site request blocked' });
+    return;
   }
   next();
 }
@@ -1675,6 +1728,19 @@ async function createServer(): Promise<void> {
       res.status(201).json({ ok: true, notification: notif });
     }
   );
+
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found' });
+  });
+
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/api/')) {
+      const message = err instanceof Error ? err.message : 'Server error';
+      res.status(500).json({ error: message });
+      return;
+    }
+    next(err);
+  });
 
   // Serve standalone Admin Dashboard (protected by in-app Bearer auth gate)
   const dashboardDir = path.resolve(__dirname, 'dashboard');
