@@ -16,7 +16,9 @@ import {
   buildStaticSnapshot,
   loadStaticVault,
   staticApplyGameTx,
+  staticClearActiveAccount,
   staticConsumeCrashTarget,
+  staticGetActiveSnapshot,
   staticLogin,
   staticMarkNotificationsRead,
   staticOneClickRegister,
@@ -325,9 +327,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         const cfgRes = await fetch('/api/platform/config', { cache: 'no-store' });
         if (!active) return;
+        const restoreStaticSession = () => {
+          const v = loadStaticVault();
+          applySettingsOnly(v.settings);
+          const activeSnap = staticGetActiveSnapshot();
+          if (activeSnap.banned) {
+            toast.error('تم تعليق هذا الحساب من لوحة الإدارة');
+            return;
+          }
+          if (activeSnap.snapshot?.user) {
+            applyServerSnapshot(activeSnap.snapshot, true);
+          }
+        };
+
         if (isBackendMissingResponse(cfgRes)) {
           staticHostModeRef.current = true;
-          applySettingsOnly(loadStaticVault().settings);
+          restoreStaticSession();
           return;
         }
         if (cfgRes.ok) {
@@ -340,12 +355,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             applySettingsOnly(data.settings);
           } else {
             staticHostModeRef.current = true;
-            applySettingsOnly(loadStaticVault().settings);
+            restoreStaticSession();
             return;
           }
         }
       } catch {
-        // Network error during initial boot; keep trying server unless static fallback is triggered
+        const activeSnap = staticGetActiveSnapshot();
+        if (activeSnap.snapshot?.user) {
+          staticHostModeRef.current = true;
+          applyServerSnapshot(activeSnap.snapshot, true);
+          return;
+        }
       }
 
       if (!active || staticHostModeRef.current) return;
@@ -403,14 +423,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const refreshPlayerState = () => {
       if (!active) return;
       if (staticHostModeRef.current) {
-        const snap = buildStaticSnapshot(loadStaticVault(), currentAccountNumber);
-        if (!snap.user || snap.user.isBanned) {
-          if (snap.user?.isBanned) toast.error('تم تعليق هذا الحساب من لوحة الإدارة');
+        const v = loadStaticVault();
+        const snap = buildStaticSnapshot(v, currentAccountNumber);
+        if (snap.user?.isBanned) {
+          toast.error('تم تعليق هذا الحساب من لوحة الإدارة');
+          staticClearActiveAccount();
           setState((prev) => ({ ...prev, user: null, deposits: [], withdrawals: [], notifications: [] }));
           setRoute('auth');
           return;
         }
-        applyServerSnapshot(snap, false);
+        if (snap.user) {
+          applyServerSnapshot(snap, false);
+        } else if (v.activeAccountNumber === null) {
+          setState((prev) => ({ ...prev, user: null, deposits: [], withdrawals: [], notifications: [] }));
+          setRoute('auth');
+        }
         return;
       }
 
@@ -427,12 +454,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ) => {
             if (!active || !data) return;
             if (!data.authenticated) {
+              // Only force logout when explicitly banned by admin; keep the player logged in otherwise
               if (data.banned) {
                 toast.error('تم تعليق هذا الحساب من لوحة الإدارة');
+                playerTokenRef.current = null;
+                setState((prev) => ({ ...prev, user: null, deposits: [], withdrawals: [], notifications: [] }));
+                setRoute('auth');
               }
-              playerTokenRef.current = null;
-              setState((prev) => ({ ...prev, user: null, deposits: [], withdrawals: [], notifications: [] }));
-              setRoute('auth');
               return;
             }
             if (data.token) playerTokenRef.current = data.token;
@@ -904,6 +932,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const logout = useCallback(() => {
     playerTokenRef.current = null;
+    staticClearActiveAccount();
     if (!staticHostModeRef.current) {
       apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
     }

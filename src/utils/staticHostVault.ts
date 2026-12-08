@@ -27,6 +27,7 @@ export interface StaticDepositRecord extends DepositRequest {
 
 export interface StaticVaultState {
   version: 4;
+  activeAccountNumber: string | null;
   settings: PlatformSettings;
   claimedAdminCred: { salt: string; hashHex: string } | null;
   players: Record<string, StaticPlayerRecord>;
@@ -54,6 +55,7 @@ const DEFAULT_STATIC_SETTINGS: PlatformSettings = {
 function createEmptyStaticVault(): StaticVaultState {
   return {
     version: 4,
+    activeAccountNumber: null,
     settings: { ...DEFAULT_STATIC_SETTINGS },
     claimedAdminCred: null,
     players: {},
@@ -341,6 +343,7 @@ export async function staticOneClickRegister(opts: {
     `رقم الحساب: ${accountNumber} — رصيدك الحالي 0.00 ج.م. قم بالإيداع (الحد الأدنى ${vault.settings.minDeposit} ج.م) لبدء اللعب.`,
     'info'
   );
+  vault.activeAccountNumber = accountNumber;
   saveStaticVault(vault);
   return {
     accountNumber,
@@ -406,6 +409,7 @@ export async function staticRegisterEmailOrPhone(opts: {
     `رقم حسابك: ${accountNumber}. رصيدك الحالي 0.00 ج.م — قم بالإيداع (الحد الأدنى ${vault.settings.minDeposit} ج.م) لبدء اللعب.`,
     'info'
   );
+  vault.activeAccountNumber = accountNumber;
   saveStaticVault(vault);
   return { snapshot: buildStaticSnapshot(vault, accountNumber) };
 }
@@ -439,8 +443,35 @@ export async function staticLogin(
   }
 
   found.last_active_at = new Date().toISOString();
+  vault.activeAccountNumber = found.account_number;
   saveStaticVault(vault);
   return { snapshot: buildStaticSnapshot(vault, found.account_number) };
+}
+
+export function staticGetActiveSnapshot(): {
+  snapshot: ReturnType<typeof buildStaticSnapshot> | null;
+  banned?: boolean;
+} {
+  const vault = loadStaticVault();
+  const acct = vault.activeAccountNumber;
+  if (!acct || !Object.prototype.hasOwnProperty.call(vault.players, acct)) {
+    return { snapshot: null };
+  }
+  const player = vault.players[acct];
+  if (player.isBanned) {
+    vault.activeAccountNumber = null;
+    saveStaticVault(vault);
+    return { snapshot: null, banned: true };
+  }
+  return { snapshot: buildStaticSnapshot(vault, acct) };
+}
+
+export function staticClearActiveAccount(): void {
+  const vault = loadStaticVault();
+  if (vault.activeAccountNumber !== null) {
+    vault.activeAccountNumber = null;
+    saveStaticVault(vault);
+  }
 }
 
 export function staticSubmitDeposit(

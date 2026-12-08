@@ -119,6 +119,7 @@ export interface StoredTxLog {
 
 export interface VaultState {
   version: 1;
+  sessionSecret?: string;
   settings: ServerPlatformSettings;
   claimedAdminCredential: { salt: string; hashHex: string } | null;
   players: Record<string, StoredPlayerRecord>;
@@ -146,6 +147,7 @@ export const DEFAULT_SERVER_SETTINGS: ServerPlatformSettings = {
 function createEmptyVault(): VaultState {
   return {
     version: 1,
+    sessionSecret: crypto.randomBytes(32).toString('hex'),
     settings: { ...DEFAULT_SERVER_SETTINGS },
     claimedAdminCredential: null,
     players: {},
@@ -253,7 +255,11 @@ function tryReadVaultFile(filePath: string): VaultState | null {
 }
 
 export function loadVault(): VaultState {
-  return tryReadVaultFile(VAULT_FILE) ?? tryReadVaultFile(TMP_VAULT_FILE) ?? createEmptyVault();
+  const loaded = tryReadVaultFile(VAULT_FILE) ?? tryReadVaultFile(TMP_VAULT_FILE) ?? createEmptyVault();
+  if (!loaded.sessionSecret || typeof loaded.sessionSecret !== 'string' || loaded.sessionSecret.length < 32) {
+    loaded.sessionSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return loaded;
 }
 
 function writeEnvelopeAtomic(dir: string, filePath: string, payload: string): void {

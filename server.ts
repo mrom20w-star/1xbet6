@@ -25,9 +25,12 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-// Server-only signing secret (never exposed to browser clients)
+// Load AES-256-GCM encrypted vault from disk
+const vault: VaultState = loadVault();
+
+// Server-only signing secret (persisted inside encrypted vault so sessions survive server restarts)
 const SESSION_SECRET =
-  process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+  process.env.SESSION_SECRET?.trim() || vault.sessionSecret || crypto.randomBytes(32).toString('hex');
 
 const VODAFONE_WALLET = '01062097463';
 const ETISALAT_WALLET = '01123229607';
@@ -75,9 +78,6 @@ const LOCKED_PAYMENT_METHODS = Object.freeze([
 const ALLOWED_METHOD_MAP = new Map(LOCKED_PAYMENT_METHODS.map((m) => [m.key, m]));
 const SAFE_DATA_IMAGE_RE = /^data:image\/(png|jpe?g|webp);base64,[A-Za-z0-9+/=]+$/;
 const PLAYER_COOKIE_NAME = 'zk_psess';
-
-// Load AES-256-GCM encrypted vault from disk
-const vault: VaultState = loadVault();
 
 function persistVault(): void {
   saveVault(vault);
@@ -266,7 +266,15 @@ function isRequestHttps(req: Request): boolean {
     .split(',')[0]
     .trim()
     .toLowerCase();
-  return req.secure || proto === 'https';
+  const origin = String(req.headers.origin || '').toLowerCase();
+  const referer = String(req.headers.referer || '').toLowerCase();
+  return (
+    req.secure ||
+    proto === 'https' ||
+    String(req.headers['x-forwarded-ssl'] || '').toLowerCase() === 'on' ||
+    origin.startsWith('https://') ||
+    referer.startsWith('https://')
+  );
 }
 
 function setPlayerSessionCookie(req: Request, res: Response, token: string): void {
@@ -1097,6 +1105,7 @@ async function createServer(): Promise<void> {
     }
 
     const token = issuePlayerToken(account);
+    setPlayerSessionCookie(req, res, token);
     res.json({
       authenticated: true,
       token,
