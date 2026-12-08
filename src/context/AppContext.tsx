@@ -11,6 +11,19 @@ import {
 } from '../types';
 import { FIXED_WALLET_VALUES, PAYMENT_METHODS } from '../data/platformData';
 import { sealVault, unsealVault } from '../utils/secureVault';
+import {
+  STATIC_VAULT_KEY,
+  buildStaticSnapshot,
+  loadStaticVault,
+  staticApplyGameTx,
+  staticConsumeCrashTarget,
+  staticLogin,
+  staticMarkNotificationsRead,
+  staticOneClickRegister,
+  staticRegisterEmailOrPhone,
+  staticSubmitDeposit,
+  staticSubmitWithdrawal,
+} from '../utils/staticHostVault';
 
 interface AppContextValue {
   route: RouteView;
@@ -163,6 +176,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // In-memory session token (never persisted to localStorage/sessionStorage)
   const playerTokenRef = useRef<string | null>(null);
+  const staticHostModeRef = useRef<boolean>(false);
   const txQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   // Persist only non-sensitive UI preferences encrypted in localStorage
@@ -198,6 +212,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }),
     [pushToast]
   );
+
+  const isBackendMissingResponse = useCallback((res: Response): boolean => {
+    if (res.status === 404 || res.status === 405 || res.status === 501) return true;
+    const ct = String(res.headers.get('content-type') || '').toLowerCase();
+    return res.ok && !ct.includes('application/json');
+  }, []);
 
   const apiFetch = useCallback((url: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers);
@@ -265,9 +285,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [toast]
   );
 
-  // Sync authoritative settings & payment methods from server + restore authenticated session if active
+  // Sync authoritative settings & payment methods from server (or encrypted static vault on static hosts)
   useEffect(() => {
     let active = true;
+    let evtSource: EventSource | null = null;
 
     const applySettingsOnly = (incoming: Partial<PlatformSettings> | undefined) => {
       if (!active || !incoming) return;
@@ -283,55 +304,95 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }));
     };
 
-    fetch('/api/platform/config', { cache: 'no-store' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { settings?: PlatformSettings } | null) => {
-        if (data?.settings) applySettingsOnly(data.settings);
-      })
-      .catch(() => {});
+    const onStorageSync = (ev: StorageEvent) => {
+      if (!active || !staticHostModeRef.current || ev.key !== STATIC_VAULT_KEY) return;
+      const snap = buildStaticSnapshot(loadStaticVault(), stateRef.current.user?.account_number);
+      if (snap.user?.isBanned) {
+        toast.error('تم تعليق هذا الحساب من لوحة الإدارة');
+        setState((prev) => ({ ...prev, user: null, deposits: [], withdrawals: [], notifications: [] }));
+        setRoute('auth');
+        return;
+      }
+      if (snap.user) {
+        applyServerSnapshot(snap, false);
+      } else {
+        applySettingsOnly(snap.settings);
+      }
+    };
+    window.addEventListener('storage', onStorageSync);
 
-    apiFetch('/api/player/state')
-      .then((res) => (res.ok ? res.json() : null))
-      .then(
-        (
-          data: {
-            authenticated?: boolean;
-            banned?: boolean;
-            token?: string;
-            snapshot?: ServerSnapshotPayload;
-          } | null
-        ) => {
-          if (!active || !data) return;
-          if (data.authenticated && data.snapshot) {
-            if (data.token) playerTokenRef.current = data.token;
-            applyServerSnapshot(data.snapshot, true);
-          } else if (data.banned) {
-            toast.error('تم تعليق هذا الحساب من لوحة الإدارة');
-            playerTokenRef.current = null;
-            setRoute('auth');
+    (async () => {
+      try {
+        const cfgRes = await fetch('/api/platform/config', { cache: 'no-store' });
+        if (!active) return;
+        if (isBackendMissingResponse(cfgRes)) {
+          staticHostModeRef.current = true;
+          applySettingsOnly(loadStaticVault().settings);
+          return;
+        }
+        if (cfgRes.ok) {
+          const data = (await cfgRes.json().catch(() => null)) as {
+            serverVault?: boolean;
+            settings?: PlatformSettings;
+          } | null;
+          if (data?.serverVault && data.settings) {
+            staticHostModeRef.current = false;
+            applySettingsOnly(data.settings);
+          } else {
+            staticHostModeRef.current = true;
+            applySettingsOnly(loadStaticVault().settings);
+            return;
           }
         }
-      )
-      .catch(() => {});
+      } catch {
+        // Network error during initial boot; keep trying server unless static fallback is triggered
+      }
 
-    let evtSource: EventSource | null = null;
-    if (typeof EventSource !== 'undefined') {
-      evtSource = new EventSource('/api/platform/stream');
-      evtSource.onmessage = (ev) => {
-        try {
-          const parsed = JSON.parse(ev.data) as { settings?: PlatformSettings };
-          if (parsed?.settings) applySettingsOnly(parsed.settings);
-        } catch {
-          // Ignore keepalive frames
-        }
-      };
-    }
+      if (!active || staticHostModeRef.current) return;
+
+      apiFetch('/api/player/state')
+        .then((res) => (res.ok && !isBackendMissingResponse(res) ? res.json() : null))
+        .then(
+          (
+            data: {
+              authenticated?: boolean;
+              banned?: boolean;
+              token?: string;
+              snapshot?: ServerSnapshotPayload;
+            } | null
+          ) => {
+            if (!active || !data) return;
+            if (data.authenticated && data.snapshot) {
+              if (data.token) playerTokenRef.current = data.token;
+              applyServerSnapshot(data.snapshot, true);
+            } else if (data.banned) {
+              toast.error('تم تعليق هذا الحساب من لوحة الإدارة');
+              playerTokenRef.current = null;
+              setRoute('auth');
+            }
+          }
+        )
+        .catch(() => {});
+
+      if (typeof EventSource !== 'undefined') {
+        evtSource = new EventSource('/api/platform/stream');
+        evtSource.onmessage = (ev) => {
+          try {
+            const parsed = JSON.parse(ev.data) as { settings?: PlatformSettings };
+            if (parsed?.settings) applySettingsOnly(parsed.settings);
+          } catch {
+            // Ignore keepalive frames
+          }
+        };
+      }
+    })();
 
     return () => {
       active = false;
       evtSource?.close();
+      window.removeEventListener('storage', onStorageSync);
     };
-  }, [apiFetch, applyServerSnapshot, toast]);
+  }, [apiFetch, applyServerSnapshot, isBackendMissingResponse, toast]);
 
   // Real-time player sync stream + fallback refresh while logged in
   const currentAccountNumber = state.user?.account_number;
@@ -341,8 +402,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const refreshPlayerState = () => {
       if (!active) return;
+      if (staticHostModeRef.current) {
+        const snap = buildStaticSnapshot(loadStaticVault(), currentAccountNumber);
+        if (!snap.user || snap.user.isBanned) {
+          if (snap.user?.isBanned) toast.error('تم تعليق هذا الحساب من لوحة الإدارة');
+          setState((prev) => ({ ...prev, user: null, deposits: [], withdrawals: [], notifications: [] }));
+          setRoute('auth');
+          return;
+        }
+        applyServerSnapshot(snap, false);
+        return;
+      }
+
       apiFetch('/api/player/state')
-        .then((res) => (res.ok ? res.json() : null))
+        .then((res) => (res.ok && !isBackendMissingResponse(res) ? res.json() : null))
         .then(
           (
             data: {
@@ -370,7 +443,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     let playerStream: EventSource | null = null;
-    if (typeof EventSource !== 'undefined') {
+    if (!staticHostModeRef.current && typeof EventSource !== 'undefined') {
       playerStream = new EventSource('/api/player/stream');
       playerStream.onmessage = (ev) => {
         try {
@@ -405,7 +478,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       playerStream?.close();
       clearInterval(pollTimer);
     };
-  }, [apiFetch, applyServerSnapshot, currentAccountNumber, toast]);
+  }, [apiFetch, applyServerSnapshot, currentAccountNumber, isBackendMissingResponse, toast]);
 
   const navigate = useCallback((nextRoute: RouteView, qGameId?: string) => {
     setRoute(nextRoute);
@@ -432,12 +505,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...prev,
       notifications: prev.notifications.map((n) => (n.read_at ? n : { ...n, read_at: now })),
     }));
+    if (staticHostModeRef.current) {
+      if (stateRef.current.user?.account_number) {
+        staticMarkNotificationsRead(stateRef.current.user.account_number);
+      }
+      return;
+    }
     apiFetch('/api/player/notifications/read', { method: 'POST' }).catch(() => {});
   }, [apiFetch]);
 
   const adjustBalance = useCallback(
     (delta: number, gameId = 'game') => {
       if (!Number.isFinite(delta) || delta === 0 || Math.abs(delta) > 5_000_000) return;
+
+      const acct = stateRef.current.user?.account_number;
+      if (staticHostModeRef.current && acct) {
+        const nextBal = staticApplyGameTx(acct, delta, gameId);
+        if (typeof nextBal === 'number') {
+          setState((prev) =>
+            prev.user ? { ...prev, user: { ...prev.user, isAdmin: false, balance: nextBal } } : prev
+          );
+        }
+        return;
+      }
 
       setState((prev) => {
         if (!prev.user) return prev;
@@ -454,7 +544,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             method: 'POST',
             body: JSON.stringify({ delta, gameId }),
           });
-          if (res.ok) {
+          if (res.ok && !isBackendMissingResponse(res)) {
             const data = (await res.json()) as { balance?: number };
             if (typeof data.balance === 'number') {
               setState((prev) =>
@@ -463,7 +553,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   : prev
               );
             }
-          } else {
+          } else if (!isBackendMissingResponse(res)) {
             // Reconcile with authoritative server state on rejection
             const stateRes = await apiFetch('/api/player/state');
             if (stateRes.ok) {
@@ -481,7 +571,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       });
     },
-    [apiFetch, applyServerSnapshot]
+    [apiFetch, applyServerSnapshot, isBackendMissingResponse]
   );
 
   const clearCrashNextPoint = useCallback(() => {
@@ -489,6 +579,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...prev,
       settings: { ...prev.settings, crashNextPoint: null },
     }));
+    if (staticHostModeRef.current) {
+      staticConsumeCrashTarget();
+      return;
+    }
     apiFetch('/api/platform/consume-crash-target', { method: 'POST' }).catch(() => {});
   }, [apiFetch]);
 
@@ -506,6 +600,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       proofName?: string;
       proofPreview?: string;
     }): Promise<DepositRequest | null> => {
+      const runStatic = () => {
+        const acct = stateRef.current.user?.account_number || '';
+        const out = staticSubmitDeposit(acct, {
+          method,
+          amount,
+          senderWallet,
+          proofName,
+          proofPreview,
+        });
+        if (out.error || !out.deposit) {
+          toast.error(out.error || 'تعذر إرسال طلب الإيداع');
+          return null;
+        }
+        if (out.snapshot) applyServerSnapshot(out.snapshot, false);
+        return out.deposit;
+      };
+
+      if (staticHostModeRef.current) return runStatic();
+
       try {
         const res = await apiFetch('/api/player/deposit', {
           method: 'POST',
@@ -517,6 +630,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             proofPreview,
           }),
         });
+        if (isBackendMissingResponse(res)) {
+          staticHostModeRef.current = true;
+          return runStatic();
+        }
         const data = (await res.json().catch(() => ({}))) as {
           error?: string;
           deposit?: DepositRequest;
@@ -533,7 +650,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return null;
       }
     },
-    [apiFetch, applyServerSnapshot, toast]
+    [apiFetch, applyServerSnapshot, isBackendMissingResponse, toast]
   );
 
   const submitWithdrawal = useCallback(
@@ -546,6 +663,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       amount: number;
       walletNumber: string;
     }): Promise<WithdrawalRequest | null> => {
+      const runStatic = () => {
+        const acct = stateRef.current.user?.account_number || '';
+        const out = staticSubmitWithdrawal(acct, { method, amount, walletNumber });
+        if (out.error || !out.withdrawal) {
+          toast.error(out.error || 'تعذر تنفيذ طلب السحب');
+          return null;
+        }
+        if (out.snapshot) applyServerSnapshot(out.snapshot, false);
+        return out.withdrawal;
+      };
+
+      if (staticHostModeRef.current) return runStatic();
+
       try {
         const res = await apiFetch('/api/player/withdraw', {
           method: 'POST',
@@ -555,6 +685,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             walletNumber,
           }),
         });
+        if (isBackendMissingResponse(res)) {
+          staticHostModeRef.current = true;
+          return runStatic();
+        }
         const data = (await res.json().catch(() => ({}))) as {
           error?: string;
           withdrawal?: WithdrawalRequest;
@@ -571,7 +705,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return null;
       }
     },
-    [apiFetch, applyServerSnapshot, toast]
+    [apiFetch, applyServerSnapshot, isBackendMissingResponse, toast]
   );
 
   const registerOneClick = useCallback(
@@ -586,6 +720,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       bonusType: string;
       promoCode?: string;
     }): Promise<{ accountNumber: string; password: string } | null> => {
+      const runStatic = async () => {
+        const out = await staticOneClickRegister({ country, currency, bonusType });
+        applyServerSnapshot(out.snapshot, false);
+        return { accountNumber: out.accountNumber, password: out.password };
+      };
+
+      if (staticHostModeRef.current) {
+        return runStatic();
+      }
+
       const doPost = () =>
         apiFetch('/api/auth/one-click', {
           method: 'POST',
@@ -603,6 +747,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (res.status >= 500) {
           await new Promise((r) => setTimeout(r, 400));
           res = await doPost();
+        }
+        if (isBackendMissingResponse(res)) {
+          staticHostModeRef.current = true;
+          return runStatic();
         }
         const data = (await res.json().catch(() => ({}))) as {
           error?: string;
@@ -623,7 +771,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return null;
       }
     },
-    [apiFetch, applyServerSnapshot, toast]
+    [apiFetch, applyServerSnapshot, isBackendMissingResponse, toast]
   );
 
   const registerEmailOrPhone = useCallback(
@@ -642,6 +790,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       country: string;
       currency: string;
     }): Promise<boolean> => {
+      const runStatic = async () => {
+        const out = await staticRegisterEmailOrPhone({
+          mode,
+          username,
+          emailOrPhone,
+          password: password || '',
+          country,
+          currency,
+        });
+        if (out.error || !out.snapshot) {
+          toast.error(out.error || 'تعذر إنشاء الحساب');
+          return false;
+        }
+        applyServerSnapshot(out.snapshot, false);
+        setRoute('lobby');
+        return true;
+      };
+
+      if (staticHostModeRef.current) {
+        return runStatic();
+      }
+
       const doPost = () =>
         apiFetch('/api/auth/register', {
           method: 'POST',
@@ -659,6 +829,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (res.status >= 500) {
           await new Promise((r) => setTimeout(r, 400));
           res = await doPost();
+        }
+        if (isBackendMissingResponse(res)) {
+          staticHostModeRef.current = true;
+          return runStatic();
         }
         const data = (await res.json().catch(() => ({}))) as {
           error?: string;
@@ -678,16 +852,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return false;
       }
     },
-    [apiFetch, applyServerSnapshot, toast]
+    [apiFetch, applyServerSnapshot, isBackendMissingResponse, toast]
   );
 
   const loginWithCredentials = useCallback(
     async (identifier: string, password: string): Promise<boolean> => {
+      const runStatic = async () => {
+        const out = await staticLogin(identifier, password);
+        if (out.error || !out.snapshot) {
+          toast.error(out.error || 'بيانات الدخول أو كلمة المرور غير صحيحة');
+          return false;
+        }
+        applyServerSnapshot(out.snapshot, false);
+        setRoute('lobby');
+        return true;
+      };
+
+      if (staticHostModeRef.current) {
+        return runStatic();
+      }
+
       try {
         const res = await apiFetch('/api/auth/login', {
           method: 'POST',
           body: JSON.stringify({ identifier, password }),
         });
+        if (isBackendMissingResponse(res)) {
+          staticHostModeRef.current = true;
+          return runStatic();
+        }
         const data = (await res.json().catch(() => ({}))) as {
           error?: string;
           token?: string;
@@ -706,12 +899,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return false;
       }
     },
-    [apiFetch, applyServerSnapshot, toast]
+    [apiFetch, applyServerSnapshot, isBackendMissingResponse, toast]
   );
 
   const logout = useCallback(() => {
     playerTokenRef.current = null;
-    apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    if (!staticHostModeRef.current) {
+      apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    }
     setState((prev) => ({
       ...prev,
       user: null,

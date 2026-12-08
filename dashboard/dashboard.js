@@ -88,8 +88,649 @@ function escapeHtml(str) {
 
 // In-memory admin session token (never persisted to localStorage/sessionStorage)
 let adminBearerToken = null;
+let staticAdminToken = null;
+let staticHostMode = false;
 let authMode = 'env';
 let pollTimer = null;
+
+// --- Static-Host Encrypted Vault Parity (used ONLY when /api/admin/* backend is absent, e.g. static hosting) ---
+const VAULT_PREFIX = 'v3';
+const STATIC_VAULT_KEY = 'zk_static_vault_v4';
+
+function hasOwn(obj, key) {
+  return Boolean(obj && Object.prototype.hasOwnProperty.call(obj, key));
+}
+
+function toAsciiDigits(val) {
+  return String(val ?? '')
+    .replace(/[\u0660-\u0669]/g, (c) => String(c.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (c) => String(c.charCodeAt(0) - 0x06f0));
+}
+
+function randomHex(byteCount) {
+  const bytes = new Uint8Array(byteCount);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function randomInt(maxExclusive) {
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    const arr = new Uint32Array(1);
+    crypto.getRandomValues(arr);
+    return arr[0] % maxExclusive;
+  }
+  return Math.floor(Math.random() * maxExclusive);
+}
+
+function getOriginDomainSeed() {
+  const host = typeof location !== 'undefined' ? location.host || '1xbet-local' : '1xbet-local';
+  let h = 0x51f29a3d;
+  for (let i = 0; i < host.length; i++) {
+    h ^= host.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h;
+}
+
+function deriveStreamMask(salt, length) {
+  const domainMix = getOriginDomainSeed();
+  const seedWords = [
+    0x7a4d91c3 ^ domainMix ^ ((salt[0] << 24) | (salt[1] << 16) | (salt[2] << 8) | salt[3]),
+    0x3b8e52a7 ^ ((salt[4] << 24) | (salt[5] << 16) | (salt[6] << 8) | salt[7]),
+    0xc91f640d ^ ((salt[8] << 24) | (salt[9] << 16) | (salt[10] << 8) | salt[11]),
+    0xa539e147 ^ ((salt[12] << 24) | (salt[13] << 16) | (salt[14] << 8) | salt[15]),
+  ];
+  let s0 = (seedWords[0] ^ 0x9e3779b9) >>> 0;
+  let s1 = (seedWords[1] ^ 0x85ebca6b) >>> 0;
+  let s2 = (seedWords[2] ^ 0xc2b2ae35) >>> 0;
+  let s3 = (seedWords[3] ^ 0x27d4eb2f) >>> 0;
+  const out = new Uint8Array(length);
+  for (let i = 0; i < length; i++) {
+    s0 = (s0 + 0x6d2b79f5) | 0;
+    let t = Math.imul(s0 ^ (s0 >>> 15), 1 | s0);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    s1 = (Math.imul(s1 ^ (s1 >>> 13), 0x45d9f3b) + (i * 0x27d4eb2d)) >>> 0;
+    s2 = (((s2 << 7) | (s2 >>> 25)) ^ t ^ s1) >>> 0;
+    s3 = (Math.imul(s3 ^ s2, 0x165667b1) + (s0 >>> 3)) >>> 0;
+    out[i] = ((t >>> 16) ^ (s1 >>> 8) ^ s2 ^ (s3 >>> 11)) & 0xff;
+  }
+  return out;
+}
+
+function computeIntegrityMac(saltHex, cipherB64) {
+  const domainMix = getOriginDomainSeed().toString(16).padStart(8, '0');
+  const input = `${VAULT_PREFIX}.${domainMix}.${saltHex}.${cipherB64}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  let h3 = 0x517cc1b7;
+  let h4 = 0x27d4eb2f;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+    h2 = (Math.imul(h2 ^ ch, 0x85ebca6b) + ((i + 1) * 0x27d4eb2f)) >>> 0;
+    h3 = (((h3 << 5) | (h3 >>> 27)) ^ h1 ^ ch) >>> 0;
+    h4 = Math.imul(h4 ^ h2 ^ ch, 0xc2b2ae35) >>> 0;
+  }
+  h1 = (h1 ^ (h3 >>> 16)) >>> 0;
+  h2 = (h2 ^ (h4 >>> 13)) >>> 0;
+  h3 = (h3 ^ (h1 >>> 11)) >>> 0;
+  h4 = (h4 ^ (h2 >>> 7)) >>> 0;
+  return [h1, h2, h3, h4].map((w) => w.toString(16).padStart(8, '0')).join('');
+}
+
+function bytesToBase64(bytes) {
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function constantTimeEquals(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function sealVault(data) {
+  const json = JSON.stringify(data);
+  const plainBytes = new TextEncoder().encode(json);
+  const salt = new Uint8Array(16);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(salt);
+  } else {
+    for (let i = 0; i < salt.length; i++) salt[i] = Math.floor(Math.random() * 256);
+  }
+  const mask = deriveStreamMask(salt, plainBytes.length);
+  const cipher = new Uint8Array(plainBytes.length);
+  for (let i = 0; i < plainBytes.length; i++) cipher[i] = plainBytes[i] ^ mask[i];
+  const saltHex = Array.from(salt).map((b) => b.toString(16).padStart(2, '0')).join('');
+  const cipherB64 = bytesToBase64(cipher);
+  const mac = computeIntegrityMac(saltHex, cipherB64);
+  return `${VAULT_PREFIX}.${saltHex}.${cipherB64}.${mac}`;
+}
+
+function unsealVault(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  const parts = raw.split('.');
+  if (parts.length !== 4 || parts[0] !== VAULT_PREFIX) return null;
+  const [, saltHex, cipherB64, mac] = parts;
+  if (!/^[0-9a-f]{32}$/i.test(saltHex) || !/^[0-9a-f]{32}$/i.test(mac)) return null;
+  const expectedMac = computeIntegrityMac(saltHex, cipherB64);
+  if (!constantTimeEquals(mac, expectedMac)) return null;
+  try {
+    const salt = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) salt[i] = parseInt(saltHex.slice(i * 2, i * 2 + 2), 16);
+    const cipher = base64ToBytes(cipherB64);
+    const mask = deriveStreamMask(salt, cipher.length);
+    const plain = new Uint8Array(cipher.length);
+    for (let i = 0; i < cipher.length; i++) plain[i] = cipher[i] ^ mask[i];
+    return JSON.parse(new TextDecoder().decode(plain));
+  } catch {
+    return null;
+  }
+}
+
+function sha256FallbackHex(str) {
+  const data = new TextEncoder().encode(str);
+  const K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+  const H = new Uint32Array([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ]);
+  const bitLen = data.length * 8;
+  const padLen = ((data.length + 9 + 63) >> 6) << 6;
+  const padded = new Uint8Array(padLen);
+  padded.set(data);
+  padded[data.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(padLen - 4, bitLen >>> 0, false);
+  const w = new Uint32Array(64);
+  const rotr = (n, x) => (x >>> n) | (x << (32 - n));
+  for (let i = 0; i < padLen; i += 64) {
+    for (let t = 0; t < 16; t++) w[t] = view.getUint32(i + t * 4, false);
+    for (let t = 16; t < 64; t++) {
+      const s0 = rotr(7, w[t - 15]) ^ rotr(18, w[t - 15]) ^ (w[t - 15] >>> 3);
+      const s1 = rotr(17, w[t - 2]) ^ rotr(19, w[t - 2]) ^ (w[t - 2] >>> 10);
+      w[t] = (w[t - 16] + s0 + w[t - 7] + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let t = 0; t < 64; t++) {
+      const S1 = rotr(6, e) ^ rotr(11, e) ^ rotr(25, e);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + K[t] + w[t]) >>> 0;
+      const S0 = rotr(2, a) ^ rotr(13, a) ^ rotr(22, a);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + temp1) >>> 0;
+      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+    }
+    H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+    H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+  }
+  return Array.from(H).map((x) => x.toString(16).padStart(8, '0')).join('');
+}
+
+async function hashPassword(password, saltHex) {
+  const input = `${saltHex}:${password}:1xbet-static-vault-v4`;
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    try {
+      const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+      return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    } catch {
+      // Fallback below
+    }
+  }
+  return sha256FallbackHex(input);
+}
+
+function createEmptyStaticVault() {
+  return {
+    version: 4,
+    settings: { ...DEFAULT_SETTINGS },
+    claimedAdminCred: null,
+    players: {},
+    deposits: {},
+    withdrawals: {},
+    personalNotifications: {},
+    broadcastNotifications: {},
+    transactions: {},
+  };
+}
+
+function loadStaticVault() {
+  try {
+    const raw = localStorage.getItem(STATIC_VAULT_KEY);
+    if (!raw) return createEmptyStaticVault();
+    const parsed = unsealVault(raw);
+    if (!parsed) {
+      localStorage.removeItem(STATIC_VAULT_KEY);
+      return createEmptyStaticVault();
+    }
+    return {
+      ...createEmptyStaticVault(),
+      ...parsed,
+      settings: { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) },
+      players: parsed.players || {},
+      deposits: parsed.deposits || {},
+      withdrawals: parsed.withdrawals || {},
+      personalNotifications: parsed.personalNotifications || {},
+      broadcastNotifications: parsed.broadcastNotifications || {},
+      transactions: parsed.transactions || {},
+    };
+  } catch {
+    return createEmptyStaticVault();
+  }
+}
+
+function saveStaticVault(vault) {
+  try {
+    localStorage.setItem(STATIC_VAULT_KEY, sealVault(vault));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function pushStaticPersonalNotification(vault, accountNumber, title, body, kind = 'info') {
+  const id = `notif-${Date.now()}-${randomHex(3)}`;
+  if (!vault.personalNotifications[accountNumber]) {
+    vault.personalNotifications[accountNumber] = {};
+  }
+  vault.personalNotifications[accountNumber][id] = {
+    id,
+    title,
+    body,
+    kind,
+    read_at: null,
+    created_at: new Date().toISOString(),
+  };
+}
+
+function logStaticTx(vault, title, amount, targetId, kind) {
+  const id = `tx-${Date.now()}-${randomHex(3)}`;
+  vault.transactions[id] = {
+    id,
+    title,
+    amount,
+    targetId,
+    kind,
+    created_at: new Date().toISOString(),
+  };
+}
+
+function toPublicStaticPlayer(p) {
+  return {
+    id: p.id,
+    account_number: p.account_number,
+    username: p.username,
+    email: p.email || '',
+    phone: p.phone || '',
+    country: p.country || 'EG',
+    currency: p.currency || 'EGP',
+    balance: Math.max(0, Number(p.balance) || 0),
+    isAdmin: false,
+    isBanned: Boolean(p.isBanned),
+    bonusType: p.bonusType,
+    created_at: p.created_at,
+    last_active_at: p.last_active_at,
+    total_deposited: Number(p.total_deposited) || 0,
+    total_withdrawn: Number(p.total_withdrawn) || 0,
+  };
+}
+
+function isStaticBackendMissing(res) {
+  if (res.status === 404 || res.status === 405 || res.status === 501) return true;
+  const ct = String(res.headers.get('content-type') || '').toLowerCase();
+  return res.ok && !ct.includes('application/json');
+}
+
+async function handleStaticAdminRequest(url, options = {}) {
+  const body = options.body ? JSON.parse(options.body) : {};
+  const vault = loadStaticVault();
+
+  if (url === '/api/admin/bootstrap') {
+    if (vault.claimedAdminCred) {
+      throw new Error('تم تعيين كلمة مرور الإدارة مسبقاً');
+    }
+    const password = String(body.password || '');
+    if (password.length < 8) {
+      throw new Error('كلمة المرور يجب أن تكون 8 أحرف على الأقل');
+    }
+    const salt = randomHex(16);
+    const hashHex = await hashPassword(password, salt);
+    vault.claimedAdminCred = { salt, hashHex };
+    saveStaticVault(vault);
+    staticAdminToken = `st_${randomHex(24)}`;
+    return { ok: true, token: staticAdminToken };
+  }
+
+  if (url === '/api/admin/login') {
+    if (!vault.claimedAdminCred) {
+      throw new Error('لم يتم تعيين كلمة مرور الإدارة بعد');
+    }
+    const password = String(body.password || '');
+    const candidateHex = await hashPassword(password, vault.claimedAdminCred.salt);
+    if (!constantTimeEquals(candidateHex, vault.claimedAdminCred.hashHex)) {
+      throw new Error('كلمة مرور الإدارة غير صحيحة');
+    }
+    staticAdminToken = `st_${randomHex(24)}`;
+    return { ok: true, token: staticAdminToken };
+  }
+
+  if (url === '/api/admin/logout') {
+    staticAdminToken = null;
+    return { ok: true };
+  }
+
+  if (!adminBearerToken || adminBearerToken !== staticAdminToken) {
+    lockDashboard('انتهت صلاحية جلسة الإدارة، يرجى تسجيل الدخول مجدداً');
+    throw new Error('Unauthorized');
+  }
+
+  if (url === '/api/admin/state') {
+    const publicPlayers = {};
+    for (const [k, p] of Object.entries(vault.players)) {
+      publicPlayers[k] = toPublicStaticPlayer(p);
+    }
+    const paymentMethods = {};
+    for (const m of DEFAULT_METHODS) {
+      paymentMethods[m.id] = { ...m, min_deposit: vault.settings.minDeposit };
+    }
+    return {
+      players: publicPlayers,
+      deposits: vault.deposits,
+      withdrawals: vault.withdrawals,
+      settings: vault.settings,
+      paymentMethods,
+      transactions: vault.transactions,
+    };
+  }
+
+  if (url === '/api/admin/settings') {
+    const patch = {};
+    if (typeof body.platformName === 'string' && body.platformName.trim()) {
+      patch.platformName = body.platformName.trim().slice(0, 40);
+    }
+    if (body.minDeposit !== undefined) patch.minDeposit = Math.max(1, Number(body.minDeposit) || 350);
+    if (body.maxDeposit !== undefined) patch.maxDeposit = Math.max(100, Number(body.maxDeposit) || 30000);
+    if (body.minBet !== undefined) patch.minBet = Math.max(1, Number(body.minBet) || 10);
+    if (body.maxBet !== undefined) patch.maxBet = Math.max(10, Number(body.maxBet) || 5000);
+    if (body.minDepositForWithdraw !== undefined) {
+      patch.minDepositForWithdraw = Math.max(0, Number(body.minDepositForWithdraw) || 350);
+    }
+    if (body.crashNextPoint !== undefined) {
+      const n = Number(body.crashNextPoint);
+      patch.crashNextPoint = Number.isFinite(n) && n >= 1 ? Math.round(n * 100) / 100 : null;
+    }
+    if (
+      body.appleRigMode === 'fair' ||
+      body.appleRigMode === 'force_win' ||
+      body.appleRigMode === 'force_loss'
+    ) {
+      patch.appleRigMode = body.appleRigMode;
+    }
+    if (typeof body.announcement === 'string') patch.announcement = body.announcement.trim().slice(0, 300);
+    if (typeof body.showPredictions === 'boolean') patch.showPredictions = body.showPredictions;
+    if (typeof body.maintenanceMode === 'boolean') patch.maintenanceMode = body.maintenanceMode;
+    vault.settings = { ...vault.settings, ...patch };
+    saveStaticVault(vault);
+    return { ok: true, settings: vault.settings };
+  }
+
+  if (url === '/api/admin/players/create') {
+    let acct = toAsciiDigits(String(body.accountNumber || '').trim()).replace(/\s+/g, '');
+    if (!acct) {
+      for (let i = 0; i < 20; i++) {
+        const candidate = `10${String(100000000 + randomInt(899999999))}`;
+        if (!hasOwn(vault.players, candidate)) {
+          acct = candidate;
+          break;
+        }
+      }
+      if (!acct) acct = `${Date.now()}`.slice(-11);
+    }
+    if (!/^[a-zA-Z0-9_-]{4,24}$/.test(acct)) {
+      throw new Error('رقم الحساب غير صالح');
+    }
+    if (hasOwn(vault.players, acct)) {
+      throw new Error('رقم الحساب مستخدم بالفعل');
+    }
+    const pass = String(body.password || '123456');
+    const salt = randomHex(16);
+    const passwordHash = await hashPassword(pass, salt);
+    const now = new Date().toISOString();
+    const balance = Math.max(0, Math.round((Number(body.balance) || 0) * 100) / 100);
+    const player = {
+      id: `usr-${Date.now()}-${randomHex(2)}`,
+      account_number: acct,
+      username: String(body.username || '').trim() || `لاعب #${acct.slice(-4)}`,
+      passwordSalt: salt,
+      passwordHash,
+      email: '',
+      phone: toAsciiDigits(String(body.phone || '').trim()),
+      country: 'EG',
+      currency: 'EGP',
+      balance,
+      isAdmin: false,
+      isBanned: false,
+      created_at: now,
+      last_active_at: now,
+      total_deposited: balance,
+      total_withdrawn: 0,
+      pendingStakes: [],
+    };
+    vault.players[acct] = player;
+    pushStaticPersonalNotification(
+      vault,
+      acct,
+      'تم إنشاء حسابك من الإدارة',
+      `رقم حسابك: ${acct} — الرصيد الافتتاحي: ${balance.toFixed(2)} ج.م.`,
+      'success'
+    );
+    logStaticTx(vault, `إنشاء حساب ${acct}`, balance, acct, 'deposit');
+    saveStaticVault(vault);
+    return { ok: true, player: toPublicStaticPlayer(player) };
+  }
+
+  if (url === '/api/admin/players/balance') {
+    const acct = toAsciiDigits(String(body.accountNumber || '').trim());
+    const player = hasOwn(vault.players, acct) ? vault.players[acct] : null;
+    if (!player) throw new Error('رقم الحساب غير موجود');
+    const amount = Math.round((Number(body.amount) || 0) * 100) / 100;
+    if (!Number.isFinite(amount) || amount < 0) throw new Error('المبلغ غير صالح');
+    const action = body.action === 'sub' ? 'deduct' : body.action;
+    if (action === 'add') {
+      player.balance = Math.round((player.balance + amount) * 100) / 100;
+      player.total_deposited = Math.round(((Number(player.total_deposited) || 0) + amount) * 100) / 100;
+      pushStaticPersonalNotification(
+        vault,
+        acct,
+        'تم شحن رصيدك',
+        `تم إضافة ${amount.toFixed(2)} ج.م إلى حسابك من الإدارة.${body.note ? ` (${String(body.note).trim()})` : ''}`,
+        'success'
+      );
+      logStaticTx(vault, `شحن رصيد ${acct}`, amount, acct, 'deposit');
+    } else if (action === 'deduct') {
+      player.balance = Math.max(0, Math.round((player.balance - amount) * 100) / 100);
+      pushStaticPersonalNotification(vault, acct, 'تعديل الرصيد', `تم خصم ${amount.toFixed(2)} ج.م من رصيدك.`, 'warning');
+      logStaticTx(vault, `خصم رصيد ${acct}`, -amount, acct, 'withdraw');
+    } else if (action === 'set') {
+      player.balance = amount;
+      logStaticTx(vault, `تعيين رصيد ${acct}`, amount, acct, 'deposit');
+    }
+    player.last_active_at = new Date().toISOString();
+    saveStaticVault(vault);
+    return { ok: true, player: toPublicStaticPlayer(player) };
+  }
+
+  if (url === '/api/admin/players/update') {
+    const acct = toAsciiDigits(String(body.accountNumber || '').trim());
+    const player = hasOwn(vault.players, acct) ? vault.players[acct] : null;
+    if (!player) throw new Error('رقم الحساب غير موجود');
+    if (typeof body.username === 'string' && body.username.trim()) {
+      player.username = body.username.trim().slice(0, 60);
+    }
+    if (typeof body.email === 'string') player.email = body.email.trim().slice(0, 100);
+    if (typeof body.phone === 'string') player.phone = toAsciiDigits(body.phone.trim()).slice(0, 30);
+    if (typeof body.country === 'string' && body.country.trim()) player.country = body.country.trim().slice(0, 10);
+    if (typeof body.currency === 'string' && body.currency.trim()) player.currency = body.currency.trim().slice(0, 10);
+    if (typeof body.banned === 'boolean') player.isBanned = body.banned;
+    if (typeof body.newPassword === 'string' && body.newPassword.trim().length >= 4) {
+      const salt = randomHex(16);
+      player.passwordSalt = salt;
+      player.passwordHash = await hashPassword(body.newPassword.trim(), salt);
+    }
+    player.last_active_at = new Date().toISOString();
+    saveStaticVault(vault);
+    return { ok: true, player: toPublicStaticPlayer(player) };
+  }
+
+  if (url === '/api/admin/players/ban') {
+    const acct = toAsciiDigits(String(body.accountNumber || '').trim());
+    const player = hasOwn(vault.players, acct) ? vault.players[acct] : null;
+    if (!player) throw new Error('رقم الحساب غير موجود');
+    player.isBanned = Boolean(body.banned);
+    saveStaticVault(vault);
+    return { ok: true, player: toPublicStaticPlayer(player) };
+  }
+
+  if (url === '/api/admin/players/delete') {
+    const acct = toAsciiDigits(String(body.accountNumber || '').trim());
+    if (!hasOwn(vault.players, acct)) throw new Error('رقم الحساب غير موجود');
+    delete vault.players[acct];
+    delete vault.personalNotifications[acct];
+    saveStaticVault(vault);
+    return { ok: true };
+  }
+
+  if (url === '/api/admin/deposits/review') {
+    const depId = String(body.depId || '').trim();
+    const dep = hasOwn(vault.deposits, depId) ? vault.deposits[depId] : null;
+    if (!dep) throw new Error('طلب الإيداع غير موجود');
+    if (dep.status !== 'pending') throw new Error('تمت مراجعة هذا الطلب مسبقاً');
+    const status = body.status === 'approved' ? 'approved' : 'rejected';
+    dep.status = status;
+    const player = hasOwn(vault.players, dep.account_number) ? vault.players[dep.account_number] : null;
+    if (status === 'approved' && !dep.credited) {
+      dep.credited = true;
+      if (player) {
+        const amt = Number(dep.amount) || 0;
+        player.balance = Math.round((player.balance + amt) * 100) / 100;
+        player.total_deposited = Math.round(((Number(player.total_deposited) || 0) + amt) * 100) / 100;
+        pushStaticPersonalNotification(
+          vault,
+          player.account_number,
+          'تم قبول الإيداع',
+          `تم قبول طلب الإيداع بمبلغ ${amt.toFixed(2)} ج.م وإضافته إلى رصيدك.`,
+          'success'
+        );
+      }
+      logStaticTx(vault, `قبول إيداع ${dep.account_number}`, Number(dep.amount) || 0, dep.account_number, 'deposit');
+    } else if (status === 'rejected' && player) {
+      pushStaticPersonalNotification(
+        vault,
+        player.account_number,
+        'تم رفض طلب الإيداع',
+        `تم رفض طلب الإيداع بمبلغ ${(Number(dep.amount) || 0).toFixed(2)} ج.م.`,
+        'warning'
+      );
+    }
+    saveStaticVault(vault);
+    return { ok: true };
+  }
+
+  if (url === '/api/admin/withdrawals/review') {
+    const wdId = String(body.wdId || '').trim();
+    const wd = hasOwn(vault.withdrawals, wdId) ? vault.withdrawals[wdId] : null;
+    if (!wd) throw new Error('طلب السحب غير موجود');
+    if (wd.status !== 'pending') throw new Error('تمت مراجعة هذا الطلب مسبقاً');
+    const status = body.status === 'approved' ? 'approved' : 'rejected';
+    wd.status = status;
+    const player = hasOwn(vault.players, wd.account_number) ? vault.players[wd.account_number] : null;
+    const amt = Number(wd.amount) || 0;
+    if (status === 'approved') {
+      if (player) {
+        player.total_withdrawn = Math.round(((Number(player.total_withdrawn) || 0) + amt) * 100) / 100;
+        pushStaticPersonalNotification(
+          vault,
+          player.account_number,
+          'تم تحويل السحب',
+          `تم تحويل مبلغ ${amt.toFixed(2)} ج.م إلى ${wd.wallet_number}.`,
+          'success'
+        );
+      }
+      logStaticTx(vault, `تحويل سحب ${wd.account_number}`, -amt, wd.account_number, 'withdraw');
+    } else if (player) {
+      player.balance = Math.round((player.balance + amt) * 100) / 100;
+      pushStaticPersonalNotification(
+        vault,
+        player.account_number,
+        'تم رفض طلب السحب',
+        `تم رفض طلب السحب وإرجاع ${amt.toFixed(2)} ج.م إلى رصيدك.`,
+        'warning'
+      );
+      logStaticTx(vault, `إرجاع سحب مرفوض ${wd.account_number}`, amt, wd.account_number, 'deposit');
+    }
+    saveStaticVault(vault);
+    return { ok: true };
+  }
+
+  if (url === '/api/admin/notifications/send') {
+    const title = String(body.title || '').trim().slice(0, 120);
+    const msgBody = String(body.body || '').trim().slice(0, 500);
+    const kind = ['info', 'success', 'warning'].includes(body.kind) ? body.kind : 'info';
+    const target = toAsciiDigits(String(body.target || '').trim());
+    if (!title) throw new Error('أدخل عنوان الإشعار');
+    if (target) {
+      if (!hasOwn(vault.players, target)) throw new Error('رقم الحساب غير موجود');
+      pushStaticPersonalNotification(vault, target, title, msgBody, kind);
+    } else {
+      const id = `bcast-${Date.now()}-${randomHex(3)}`;
+      vault.broadcastNotifications[id] = {
+        id,
+        title,
+        body: msgBody,
+        kind,
+        read_at: null,
+        created_at: new Date().toISOString(),
+      };
+    }
+    saveStaticVault(vault);
+    return { ok: true };
+  }
+
+  throw new Error('تعذر تنفيذ العملية');
+}
 
 function showAuthError(msg) {
   const el = $('auth-gate-error');
@@ -116,6 +757,7 @@ function setConnStatus(ok, text) {
 
 function lockDashboard(reason) {
   adminBearerToken = null;
+  staticAdminToken = null;
   if (pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;
@@ -128,7 +770,30 @@ function lockDashboard(reason) {
   void refreshAdminAuthStatus();
 }
 
+function renderAuthGateMode() {
+  if (authMode === 'unclaimed') {
+    $('auth-gate-title').textContent = 'تعيين كلمة مرور الإدارة لأول مرة';
+    $('auth-gate-subtitle').textContent =
+      'اختر كلمة مرور قوية (8 أحرف على الأقل) لقفل لوحة التحكم ومنع أي وصول غير مصرح به.';
+    $('admin-pass-confirm-wrap').classList.remove('hidden');
+    $('admin-pass-input').setAttribute('autocomplete', 'new-password');
+    $('admin-pass-input').minLength = 8;
+    $('auth-gate-submit').textContent = 'حفظ كلمة المرور والدخول';
+  } else {
+    $('auth-gate-title').textContent = 'دخول لوحة الإدارة المحمية';
+    $('auth-gate-subtitle').textContent =
+      'أدخل كلمة مرور الإدارة للمتابعة والتحكم في المنصة.';
+    $('admin-pass-confirm-wrap').classList.add('hidden');
+    $('admin-pass-input').setAttribute('autocomplete', 'current-password');
+    $('admin-pass-input').minLength = 4;
+    $('auth-gate-submit').textContent = 'دخول آمن';
+  }
+}
+
 async function adminApi(url, options = {}) {
+  if (staticHostMode) {
+    return handleStaticAdminRequest(url, options);
+  }
   const headers = new Headers(options.headers || {});
   headers.set('X-Requested-With', '1XBET-App');
   if (options.body && !headers.has('Content-Type')) {
@@ -143,6 +808,10 @@ async function adminApi(url, options = {}) {
     credentials: 'same-origin',
     cache: 'no-store',
   });
+  if (isStaticBackendMissing(res)) {
+    staticHostMode = true;
+    return handleStaticAdminRequest(url, options);
+  }
   if (res.status === 401 && adminBearerToken) {
     lockDashboard('انتهت صلاحية جلسة الإدارة، يرجى تسجيل الدخول مجدداً');
     throw new Error('Unauthorized');
@@ -157,25 +826,17 @@ async function adminApi(url, options = {}) {
 async function refreshAdminAuthStatus() {
   try {
     const res = await fetch('/api/admin/status', { cache: 'no-store' });
+    if (isStaticBackendMissing(res)) {
+      staticHostMode = true;
+      const vault = loadStaticVault();
+      authMode = vault.claimedAdminCred ? 'claimed' : 'unclaimed';
+      renderAuthGateMode();
+      return;
+    }
+    staticHostMode = false;
     const data = await res.json();
     authMode = data.mode || 'env';
-    if (authMode === 'unclaimed') {
-      $('auth-gate-title').textContent = 'تعيين كلمة مرور الإدارة لأول مرة';
-      $('auth-gate-subtitle').textContent =
-        'اختر كلمة مرور قوية (8 أحرف على الأقل) لقفل لوحة التحكم ومنع أي وصول غير مصرح به.';
-      $('admin-pass-confirm-wrap').classList.remove('hidden');
-      $('admin-pass-input').setAttribute('autocomplete', 'new-password');
-      $('admin-pass-input').minLength = 8;
-      $('auth-gate-submit').textContent = 'حفظ كلمة المرور والدخول';
-    } else {
-      $('auth-gate-title').textContent = 'دخول لوحة الإدارة المحمية';
-      $('auth-gate-subtitle').textContent =
-        'أدخل كلمة مرور الإدارة للمتابعة والتحكم في المنصة.';
-      $('admin-pass-confirm-wrap').classList.add('hidden');
-      $('admin-pass-input').setAttribute('autocomplete', 'current-password');
-      $('admin-pass-input').minLength = 4;
-      $('auth-gate-submit').textContent = 'دخول آمن';
-    }
+    renderAuthGateMode();
   } catch {
     showAuthError('تعذر الاتصال بخادم الحماية');
   }
@@ -194,7 +855,10 @@ async function syncAdminState() {
       state.settings = { ...DEFAULT_SETTINGS, ...data.settings };
       syncSettingsInputs();
     }
-    setConnStatus(true, 'متصل ومشفّر بالسيرفر');
+    setConnStatus(
+      true,
+      staticHostMode ? 'وضع الاستضافة الثابتة (مشفر محلياً)' : 'متصل ومشفّر بالسيرفر'
+    );
     renderAll();
     renderWallets();
     renderTxLogs();
@@ -212,6 +876,12 @@ function startDashboardSync() {
     void syncAdminState();
   }, 3000);
 }
+
+window.addEventListener('storage', (ev) => {
+  if (staticHostMode && adminBearerToken && ev.key === STATIC_VAULT_KEY) {
+    void syncAdminState();
+  }
+});
 
 // Navigation Tabs
 const tabTitles = {

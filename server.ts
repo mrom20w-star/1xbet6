@@ -97,6 +97,13 @@ const apiRateMap = new Map<string, { count: number; resetAt: number }>();
 const MAX_API_PER_MINUTE = 300;
 const MAX_SSE_CLIENTS = 500;
 
+// Scanner / automated-probe IP shield
+const scannerStrikes = new Map<string, { count: number; bannedUntil: number }>();
+const SCANNER_UA_RE =
+  /(sqlmap|nikto|nuclei|zgrab|masscan|gobuster|dirbuster|wfuzz|hydra|acunetix|nessus|openvas|nmap|feroxbuster|wpscan|jaeles)/i;
+const PROBE_PATH_RE =
+  /(\/wp-admin|\/wp-login|\/wp-content|\/xmlrpc\.php|\/phpmyadmin|\/cgi-bin|\/\.aws|\/\.ssh|\/\.ds_store|\/\.well-known\/security|\.(?:php|asp|aspx|jsp|sql|bak|old|swp)$)/i;
+
 // Active SSE subscribers
 const sseClients = new Set<Response>();
 const playerStreams = new Map<string, Set<Response>>();
@@ -663,9 +670,19 @@ async function createServer(): Promise<void> {
   app.set('trust proxy', true);
   app.use(express.json({ limit: '4mb' }));
 
-  // Block direct download/inspection of sensitive server files, env files, encrypted vault, and source maps
+  // Block direct download/inspection of sensitive server files, env files, encrypted vault, and automated scanners
   app.use((req: Request, res: Response, next: NextFunction) => {
     const p = req.path.toLowerCase();
+    const ip = getClientIp(req);
+    const now = Date.now();
+    const ua = String(req.headers['user-agent'] || '');
+
+    const strike = scannerStrikes.get(ip);
+    if (strike && strike.bannedUntil > now) {
+      res.status(403).json({ error: 'Access denied' });
+      return;
+    }
+
     if (
       p.startsWith('/.vault') ||
       p.startsWith('/server') ||
@@ -678,8 +695,17 @@ async function createServer(): Promise<void> {
       p === '/metadata.json' ||
       p === '/dashboard/readme.txt' ||
       (IS_PROD && p.startsWith('/src/')) ||
-      p.endsWith('.map')
+      p.endsWith('.map') ||
+      PROBE_PATH_RE.test(p) ||
+      SCANNER_UA_RE.test(ua)
     ) {
+      if (scannerStrikes.size > 5000) scannerStrikes.clear();
+      const prev = scannerStrikes.get(ip);
+      const count = (prev?.count || 0) + 1;
+      scannerStrikes.set(ip, {
+        count,
+        bannedUntil: count >= 3 ? now + 15 * 60 * 1000 : 0,
+      });
       res.status(403).json({ error: 'Access denied' });
       return;
     }
@@ -693,6 +719,7 @@ async function createServer(): Promise<void> {
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive, nosnippet, noimageindex');
 
     if (req.path.startsWith('/api/')) {
       res.setHeader('Cache-Control', 'no-store');
@@ -701,8 +728,6 @@ async function createServer(): Promise<void> {
         return;
       }
       if (req.path !== '/api/platform/stream' && req.path !== '/api/player/stream') {
-        const ip = getClientIp(req);
-        const now = Date.now();
         if (apiRateMap.size > 5000) {
           for (const [k, v] of apiRateMap.entries()) {
             if (now > v.resetAt) apiRateMap.delete(k);
@@ -726,6 +751,7 @@ async function createServer(): Promise<void> {
   // ── Public Read-Only Platform Config & Stream ───────────────────────────────────
   app.get('/api/platform/config', (_req: Request, res: Response) => {
     res.json({
+      serverVault: true,
       settings: vault.settings,
       paymentMethods: getLockedPaymentMethods(),
     });
