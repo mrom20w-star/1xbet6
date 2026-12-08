@@ -49,13 +49,13 @@ export const GAMES_CATALOG: GameItem[] = [
 
 export const GAME_CATEGORIES = ['الكل', 'لك', 'الأفضل', 'اليانصيب'] as const;
 
-export const FIXED_WALLET_NUMBERS = Object.freeze(['01062097463', '01123229607', '01005461437'] as const);
+export const FIXED_WALLET_NUMBERS = Object.freeze(['01062097463', '01123229607'] as const);
 const COMBINED_CASH_WALLETS = FIXED_WALLET_NUMBERS.join(' / ');
 
 export const FIXED_WALLET_VALUES: Readonly<Record<string, string>> = Object.freeze({
-  vodafone_cash: '01062097463 / 01005461437',
+  vodafone_cash: COMBINED_CASH_WALLETS,
   orange_cash: COMBINED_CASH_WALLETS,
-  etisalat_cash: '01123229607 / 01005461437',
+  etisalat_cash: '01123229607',
 });
 
 export const PAYMENT_METHODS: readonly PaymentMethod[] = Object.freeze([

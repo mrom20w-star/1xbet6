@@ -29,15 +29,16 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 const SESSION_SECRET =
   process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 
-const EXTRA_WALLET = '01005461437';
-const COMBINED_WALLETS = `01062097463 / 01123229607 / ${EXTRA_WALLET}`;
+const VODAFONE_WALLET = '01062097463';
+const ETISALAT_WALLET = '01123229607';
+const COMBINED_WALLETS = `${VODAFONE_WALLET} / ${ETISALAT_WALLET}`;
 
 const LOCKED_PAYMENT_METHODS = Object.freeze([
   Object.freeze({
     id: 'pm-vodafone',
     key: 'vodafone_cash',
     label: 'فودافون كاش',
-    wallet_value: `01062097463 / ${EXTRA_WALLET}`,
+    wallet_value: COMBINED_WALLETS,
     category: 'recommended',
     allow_deposit: true,
     allow_withdraw: true,
@@ -61,7 +62,7 @@ const LOCKED_PAYMENT_METHODS = Object.freeze([
     id: 'pm-etisalat',
     key: 'etisalat_cash',
     label: 'اتصالات كاش',
-    wallet_value: `01123229607 / ${EXTRA_WALLET}`,
+    wallet_value: ETISALAT_WALLET,
     category: 'recommended',
     allow_deposit: true,
     allow_withdraw: true,
@@ -87,22 +88,39 @@ const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAX_FAILED_ATTEMPTS = 8;
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 
-// Registration flood protection per IP (separate from login failures)
+// Registration & financial spam protection per IP (separate from login failures)
 const REGISTER_WINDOW_MS = 10 * 60 * 1000;
-const MAX_REGISTRATIONS_PER_WINDOW = 40;
+const MAX_REGISTRATIONS_PER_WINDOW = 25;
 const registerAttempts = new Map<string, { count: number; resetAt: number }>();
+const actionRateMap = new Map<string, { count: number; resetAt: number }>();
+const MAX_FIN_ACTIONS_PER_WINDOW = 15;
 
 // General API rate-limiter per IP (sliding 1-minute window)
 const apiRateMap = new Map<string, { count: number; resetAt: number }>();
 const MAX_API_PER_MINUTE = 300;
 const MAX_SSE_CLIENTS = 500;
+const MAX_TRACKED_IPS = 5000;
 
-// Scanner / automated-probe IP shield
+// Scanner, crawler, fuzzer & automated abuse-bot IP shield
 const scannerStrikes = new Map<string, { count: number; bannedUntil: number }>();
 const SCANNER_UA_RE =
-  /(sqlmap|nikto|nuclei|zgrab|masscan|gobuster|dirbuster|wfuzz|hydra|acunetix|nessus|openvas|nmap|feroxbuster|wpscan|jaeles)/i;
+  /(sqlmap|nikto|nuclei|zgrab|masscan|zmap|gobuster|dirbuster|dirsearch|ffuf|wfuzz|hydra|medusa|patator|acunetix|nessus|openvas|nmap|feroxbuster|wpscan|jaeles|burpsuite|owasp|zaproxy|qualys|rapid7|netsparker|appscan|w3af|arachni|skipfish|commix|xsstrike|dalfox|havij|httrack|webcopier|teleport|scrapy|headlesschrome|phantomjs|playwright|puppeteer|selenium|python-requests|python-urllib|aiohttp|go-http-client|libwww-perl|curl\/|wget\/|ahrefsbot|semrushbot|mj12bot|dotbot|petalbot|bytespider|gptbot|ccbot|claudebot|googlebot|bingbot|yandex|baiduspider|duckduckbot|exabot|censys|shodan)/i;
 const PROBE_PATH_RE =
-  /(\/wp-admin|\/wp-login|\/wp-content|\/xmlrpc\.php|\/phpmyadmin|\/cgi-bin|\/\.aws|\/\.ssh|\/\.ds_store|\/\.well-known\/security|\.(?:php|asp|aspx|jsp|sql|bak|old|swp)$)/i;
+  /(\/wp-admin|\/wp-login|\/wp-content|\/wp-includes|\/xmlrpc\.php|\/phpmyadmin|\/pma|\/cgi-bin|\/\.aws|\/\.ssh|\/\.svn|\/\.hg|\/\.bzr|\/\.ds_store|\/\.htaccess|\/\.htpasswd|\/web\.config|\/server-status|\/server-info|\/actuator|\/swagger|\/api-docs|\/graphql|\/phpinfo|\/console|\/debug|\/trace|\/metrics|\/\.well-known\/security|\.(?:php|asp|aspx|jsp|cgi|sql|bak|old|orig|swp|ini|log|yml|yaml|toml|tar|zip|gz|7z)$)/i;
+const MALICIOUS_URL_RE =
+  /(\.\.\/|\.\.\\|%2e%2e|\/etc\/passwd|win\.ini|<script|javascript:|onerror=|onload=|union\s+select|waitfor\s+delay|benchmark\(|sleep\(\d)/i;
+const ALLOWED_HTTP_METHODS = new Set(['GET', 'HEAD', 'POST']);
+
+function evictOldestIfFull<K, V>(map: Map<K, V>, maxSize = MAX_TRACKED_IPS): void {
+  if (map.size < maxSize) return;
+  const excess = map.size - maxSize + 250;
+  let removed = 0;
+  for (const key of map.keys()) {
+    map.delete(key);
+    removed += 1;
+    if (removed >= excess) break;
+  }
+}
 
 // Active SSE subscribers
 const sseClients = new Set<Response>();
@@ -290,12 +308,28 @@ function getAuthenticatedPlayerAccount(req: Request): string | null {
   return null;
 }
 
+function isLoopbackIp(ip: string): boolean {
+  const clean = ip.replace(/^::ffff:/, '').toLowerCase();
+  return clean === '127.0.0.1' || clean === '::1' || clean === 'localhost' || clean === 'unknown';
+}
+
 function getClientIp(req: Request): string {
+  const rawRemote = req.socket.remoteAddress || 'unknown';
+  const cfIp = typeof req.headers['cf-connecting-ip'] === 'string' ? req.headers['cf-connecting-ip'].trim() : '';
+  if (cfIp && /^[\da-fA-F.:]{3,45}$/.test(cfIp)) return cfIp;
+
   const fwd = req.headers['x-forwarded-for'];
   if (typeof fwd === 'string' && fwd.trim()) {
-    return fwd.split(',')[0].trim();
+    const parts = fwd
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => /^[\da-fA-F.:]{3,45}$/.test(s));
+    if (parts.length > 0) {
+      // Take the rightmost proxy-appended client IP to prevent left-side header spoofing
+      return parts[parts.length - 1];
+    }
   }
-  return req.socket.remoteAddress || 'unknown';
+  return rawRemote;
 }
 
 function isRateLimited(ip: string): boolean {
@@ -310,6 +344,7 @@ function isRateLimited(ip: string): boolean {
 
 function recordFailedAttempt(ip: string): void {
   const now = Date.now();
+  evictOldestIfFull(loginAttempts);
   const entry = loginAttempts.get(ip);
   if (!entry || now > entry.resetAt) {
     loginAttempts.set(ip, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
@@ -324,11 +359,7 @@ function clearFailedAttempts(ip: string): void {
 
 function isRegisterRateLimited(ip: string): boolean {
   const now = Date.now();
-  if (registerAttempts.size > 5000) {
-    for (const [k, v] of registerAttempts.entries()) {
-      if (now > v.resetAt) registerAttempts.delete(k);
-    }
-  }
+  evictOldestIfFull(registerAttempts);
   const entry = registerAttempts.get(ip);
   if (!entry || now > entry.resetAt) {
     registerAttempts.set(ip, { count: 1, resetAt: now + REGISTER_WINDOW_MS });
@@ -336,6 +367,18 @@ function isRegisterRateLimited(ip: string): boolean {
   }
   entry.count += 1;
   return entry.count > MAX_REGISTRATIONS_PER_WINDOW;
+}
+
+function isActionRateLimited(ip: string): boolean {
+  const now = Date.now();
+  evictOldestIfFull(actionRateMap);
+  const entry = actionRateMap.get(ip);
+  if (!entry || now > entry.resetAt) {
+    actionRateMap.set(ip, { count: 1, resetAt: now + REGISTER_WINDOW_MS });
+    return false;
+  }
+  entry.count += 1;
+  return entry.count > MAX_FIN_ACTIONS_PER_WINDOW;
 }
 
 function normalizeHost(host: string): string {
@@ -665,23 +708,34 @@ async function createServer(): Promise<void> {
   const httpServer = http.createServer(app);
   httpServer.requestTimeout = 15000;
   httpServer.headersTimeout = 10000;
+  httpServer.keepAliveTimeout = 8000;
+  httpServer.maxRequestsPerSocket = 200;
 
   app.disable('x-powered-by');
   app.set('trust proxy', true);
-  app.use(express.json({ limit: '4mb' }));
+  app.use(express.json({ limit: '3mb' }));
 
-  // Block direct download/inspection of sensitive server files, env files, encrypted vault, and automated scanners
+  // Shield against automated tools, fuzzers, scrapers, invalid HTTP methods, and sensitive file inspection
   app.use((req: Request, res: Response, next: NextFunction) => {
     const p = req.path.toLowerCase();
+    const rawUrl = String(req.originalUrl || req.url || '').slice(0, 2048);
     const ip = getClientIp(req);
     const now = Date.now();
     const ua = String(req.headers['user-agent'] || '');
 
-    const strike = scannerStrikes.get(ip);
+    if (!ALLOWED_HTTP_METHODS.has(req.method)) {
+      res.status(403).json({ error: 'Method not allowed' });
+      return;
+    }
+
+    const strike = !isLoopbackIp(ip) ? scannerStrikes.get(ip) : undefined;
     if (strike && strike.bannedUntil > now) {
       res.status(403).json({ error: 'Access denied' });
       return;
     }
+
+    const isMissingExternalPostUa =
+      !isLoopbackIp(ip) && req.path.startsWith('/api/') && req.method === 'POST' && ua.trim().length < 8;
 
     if (
       p.startsWith('/.vault') ||
@@ -697,15 +751,19 @@ async function createServer(): Promise<void> {
       (IS_PROD && p.startsWith('/src/')) ||
       p.endsWith('.map') ||
       PROBE_PATH_RE.test(p) ||
-      SCANNER_UA_RE.test(ua)
+      MALICIOUS_URL_RE.test(rawUrl) ||
+      SCANNER_UA_RE.test(ua) ||
+      isMissingExternalPostUa
     ) {
-      if (scannerStrikes.size > 5000) scannerStrikes.clear();
-      const prev = scannerStrikes.get(ip);
-      const count = (prev?.count || 0) + 1;
-      scannerStrikes.set(ip, {
-        count,
-        bannedUntil: count >= 3 ? now + 15 * 60 * 1000 : 0,
-      });
+      if (!isLoopbackIp(ip)) {
+        evictOldestIfFull(scannerStrikes);
+        const prev = scannerStrikes.get(ip);
+        const count = (prev?.count || 0) + 1;
+        scannerStrikes.set(ip, {
+          count,
+          bannedUntil: count >= 2 ? now + 30 * 60 * 1000 : 0,
+        });
+      }
       res.status(403).json({ error: 'Access denied' });
       return;
     }
@@ -720,19 +778,17 @@ async function createServer(): Promise<void> {
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
     res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive, nosnippet, noimageindex');
+    res.setHeader(
+      'Content-Security-Policy',
+      IS_PROD
+        ? "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self';"
+        : "object-src 'none'; base-uri 'self'; form-action 'self';"
+    );
 
     if (req.path.startsWith('/api/')) {
       res.setHeader('Cache-Control', 'no-store');
-      if (req.method === 'OPTIONS') {
-        res.status(403).json({ error: 'Cross-origin preflight disabled' });
-        return;
-      }
       if (req.path !== '/api/platform/stream' && req.path !== '/api/player/stream') {
-        if (apiRateMap.size > 5000) {
-          for (const [k, v] of apiRateMap.entries()) {
-            if (now > v.resetAt) apiRateMap.delete(k);
-          }
-        }
+        evictOldestIfFull(apiRateMap);
         const entry = apiRateMap.get(ip);
         if (!entry || now > entry.resetAt) {
           apiRateMap.set(ip, { count: 1, resetAt: now + 60_000 });
@@ -1094,6 +1150,10 @@ async function createServer(): Promise<void> {
     verifyAppRequest,
     requirePlayerAuth,
     (req: Request, res: Response) => {
+      if (isActionRateLimited(getClientIp(req))) {
+        res.status(429).json({ error: 'محاولات كثيرة، حاول لاحقاً' });
+        return;
+      }
       const acct = (req as Request & { playerAccount: string }).playerAccount;
       const player = getPlayer(acct);
       if (!player) {
@@ -1174,6 +1234,10 @@ async function createServer(): Promise<void> {
     verifyAppRequest,
     requirePlayerAuth,
     (req: Request, res: Response) => {
+      if (isActionRateLimited(getClientIp(req))) {
+        res.status(429).json({ error: 'محاولات كثيرة، حاول لاحقاً' });
+        return;
+      }
       const acct = (req as Request & { playerAccount: string }).playerAccount;
       const player = getPlayer(acct);
       if (!player) {
@@ -1813,13 +1877,21 @@ async function createServer(): Promise<void> {
     res.status(404).json({ error: 'API endpoint not found' });
   });
 
-  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
-    if (req.path.startsWith('/api/')) {
-      const message = err instanceof Error ? err.message : 'Server error';
-      res.status(500).json({ error: message });
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    const errObj = err as { status?: number; type?: string } | undefined;
+    if (err instanceof SyntaxError || errObj?.type === 'entity.parse.failed' || errObj?.status === 400) {
+      res.status(400).json({ error: 'Invalid request payload' });
       return;
     }
-    next(err);
+    if (errObj?.type === 'entity.too.large' || errObj?.status === 413) {
+      res.status(413).json({ error: 'Payload too large' });
+      return;
+    }
+    if (req.path.startsWith('/api/')) {
+      res.status(500).json({ error: 'Server error' });
+      return;
+    }
+    res.status(500).send('Internal Server Error');
   });
 
   // Serve standalone Admin Dashboard (protected by in-app Bearer auth gate)
@@ -1861,9 +1933,25 @@ async function createServer(): Promise<void> {
   }
   persistVault();
 
+  httpServer.on('clientError', (_err, socket) => {
+    if (socket.writable) {
+      socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+    } else {
+      socket.destroy();
+    }
+  });
+
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
   });
 }
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught exception kept alive:', err instanceof Error ? err.message : 'unknown');
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled rejection kept alive:', reason instanceof Error ? reason.message : 'unknown');
+});
 
 void createServer();

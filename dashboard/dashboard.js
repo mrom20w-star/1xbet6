@@ -14,13 +14,14 @@ const DEFAULT_SETTINGS = {
   announcement: '',
 };
 
-const EXTRA_WALLET = '01005461437';
-const COMBINED_CASH_WALLETS = `01062097463 / 01123229607 / ${EXTRA_WALLET}`;
+const VODAFONE_WALLET = '01062097463';
+const ETISALAT_WALLET = '01123229607';
+const COMBINED_CASH_WALLETS = `${VODAFONE_WALLET} / ${ETISALAT_WALLET}`;
 
 const FIXED_WALLET_VALUES = {
-  vodafone_cash: `01062097463 / ${EXTRA_WALLET}`,
+  vodafone_cash: COMBINED_CASH_WALLETS,
   orange_cash: COMBINED_CASH_WALLETS,
-  etisalat_cash: `01123229607 / ${EXTRA_WALLET}`,
+  etisalat_cash: ETISALAT_WALLET,
 };
 
 const DEFAULT_METHODS = [
@@ -63,6 +64,42 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
   }
 });
+
+if (typeof MutationObserver !== 'undefined' && document.documentElement) {
+  const isLocalScript = (src) => {
+    if (!src) return true;
+    if (src.startsWith('/') || src.startsWith('./') || src.startsWith('blob:')) return true;
+    try {
+      return new URL(src, location.origin).origin === location.origin;
+    } catch {
+      return false;
+    }
+  };
+  const scrubInjected = (node) => {
+    if (!(node instanceof Element)) return;
+    if (node.tagName === 'OBJECT' || node.tagName === 'EMBED' || node.tagName === 'IFRAME') {
+      node.remove();
+      return;
+    }
+    if (node.tagName === 'SCRIPT') {
+      const src = node.getAttribute('src') || '';
+      if (src && !isLocalScript(src)) {
+        node.remove();
+        return;
+      }
+    }
+    if (node.querySelectorAll) {
+      node.querySelectorAll('object, embed, iframe').forEach((el) => el.remove());
+      node.querySelectorAll('script[src]').forEach((el) => {
+        const src = el.getAttribute('src') || '';
+        if (src && !isLocalScript(src)) el.remove();
+      });
+    }
+  };
+  new MutationObserver((mutations) => {
+    for (const m of mutations) m.addedNodes.forEach(scrubInjected);
+  }).observe(document.documentElement, { childList: true, subtree: true });
+}
 
 function showToast(msg, type = 'ok') {
   const root = $('toast-root');

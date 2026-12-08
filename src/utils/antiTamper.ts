@@ -10,6 +10,17 @@ import { unsealVault } from './secureVault';
 let initialized = false;
 const LEGACY_KEYS = ['ziko_5fa27_platform_state_v1'];
 const PREFS_KEY = 'zk5f27_ui_prefs_v3';
+const STATIC_VAULT_KEY = 'zk_static_vault_v4';
+
+function isAuthorizedScriptSrc(src: string): boolean {
+  if (!src) return true;
+  if (src.startsWith('/') || src.startsWith('./') || src.startsWith('blob:')) return true;
+  try {
+    return new URL(src, location.origin).origin === location.origin;
+  } catch {
+    return false;
+  }
+}
 
 export function initAntiTamper(): void {
   if (initialized || typeof window === 'undefined' || typeof document === 'undefined') {
@@ -17,7 +28,7 @@ export function initAntiTamper(): void {
   }
   initialized = true;
 
-  // Purge any legacy client-side state keys so balances/accounts live strictly on the server
+  // Purge any legacy client-side state keys so balances/accounts live strictly in encrypted vaults
   try {
     for (const k of LEGACY_KEYS) {
       localStorage.removeItem(k);
@@ -37,18 +48,53 @@ export function initAntiTamper(): void {
     // Already frozen
   }
 
-  // Detect and wipe tampered client storage values
+  // Detect and wipe tampered encrypted client storage values immediately
   window.addEventListener('storage', (ev) => {
-    if (ev.key === PREFS_KEY && ev.newValue) {
+    if ((ev.key === PREFS_KEY || ev.key === STATIC_VAULT_KEY) && ev.newValue) {
       if (!unsealVault(ev.newValue)) {
         try {
-          localStorage.removeItem(PREFS_KEY);
+          localStorage.removeItem(ev.key);
         } catch {
           // ignore
         }
       }
     }
   });
+
+  // DOM Integrity Guard: strip unauthorized third-party scripts/iframes/embeds injected at runtime
+  if (typeof MutationObserver !== 'undefined' && document.documentElement) {
+    const scrubNode = (node: Node) => {
+      if (!(node instanceof Element)) return;
+      const tag = node.tagName;
+      if (tag === 'OBJECT' || tag === 'EMBED' || tag === 'IFRAME') {
+        node.remove();
+        return;
+      }
+      if (tag === 'SCRIPT') {
+        const src = node.getAttribute('src') || '';
+        if (src && !isAuthorizedScriptSrc(src)) {
+          node.remove();
+          return;
+        }
+      }
+      if (node.querySelectorAll) {
+        node.querySelectorAll('object, embed, iframe').forEach((el) => el.remove());
+        node.querySelectorAll('script[src]').forEach((el) => {
+          const src = el.getAttribute('src') || '';
+          if (src && !isAuthorizedScriptSrc(src)) {
+            el.remove();
+          }
+        });
+      }
+    };
+
+    const observer = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        m.addedNodes.forEach(scrubNode);
+      }
+    });
+    observer.observe(document.documentElement, { childList: true, subtree: true });
+  }
 
   // Block context menu outside form inputs
   document.addEventListener(

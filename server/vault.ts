@@ -225,17 +225,27 @@ function tryReadVaultFile(filePath: string): VaultState | null {
       decipher.final(),
     ]).toString('utf8');
 
+    const safeRecord = <T>(obj: unknown): Record<string, T> => {
+      const out: Record<string, T> = {};
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+      for (const [k, v] of Object.entries(obj)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        out[k] = v as T;
+      }
+      return out;
+    };
+
     const parsed = JSON.parse(plain) as Partial<VaultState>;
     return {
       ...createEmptyVault(),
       ...parsed,
       settings: { ...DEFAULT_SERVER_SETTINGS, ...(parsed.settings ?? {}) },
-      players: parsed.players ?? {},
-      deposits: parsed.deposits ?? {},
-      withdrawals: parsed.withdrawals ?? {},
-      personalNotifications: parsed.personalNotifications ?? {},
-      broadcastNotifications: parsed.broadcastNotifications ?? {},
-      transactions: parsed.transactions ?? {},
+      players: safeRecord<StoredPlayerRecord>(parsed.players),
+      deposits: safeRecord<StoredDepositRequest>(parsed.deposits),
+      withdrawals: safeRecord<StoredWithdrawalRequest>(parsed.withdrawals),
+      personalNotifications: safeRecord<Record<string, StoredNotification>>(parsed.personalNotifications),
+      broadcastNotifications: safeRecord<StoredNotification>(parsed.broadcastNotifications),
+      transactions: safeRecord<StoredTxLog>(parsed.transactions),
     };
   } catch {
     return null;
@@ -258,6 +268,26 @@ function pruneVault(state: VaultState): void {
   if (txEntries.length > 1000) {
     txEntries.sort((a, b) => String(b[1].created_at).localeCompare(String(a[1].created_at)));
     state.transactions = Object.fromEntries(txEntries.slice(0, 1000));
+  }
+
+  const depEntries = Object.entries(state.deposits);
+  if (depEntries.length > 2500) {
+    const pending = depEntries.filter(([, d]) => d.status === 'pending');
+    const reviewed = depEntries
+      .filter(([, d]) => d.status !== 'pending')
+      .sort((a, b) => String(b[1].created_at).localeCompare(String(a[1].created_at)))
+      .slice(0, 2000);
+    state.deposits = Object.fromEntries([...pending, ...reviewed]);
+  }
+
+  const wdEntries = Object.entries(state.withdrawals);
+  if (wdEntries.length > 2500) {
+    const pending = wdEntries.filter(([, w]) => w.status === 'pending');
+    const reviewed = wdEntries
+      .filter(([, w]) => w.status !== 'pending')
+      .sort((a, b) => String(b[1].created_at).localeCompare(String(a[1].created_at)))
+      .slice(0, 2000);
+    state.withdrawals = Object.fromEntries([...pending, ...reviewed]);
   }
 
   const bcastEntries = Object.entries(state.broadcastNotifications);
