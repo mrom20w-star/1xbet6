@@ -264,11 +264,15 @@ const WithdrawModal: React.FC<{
       toast.error('الرصيد غير كافٍ');
       return;
     }
-    if (!walletNumber.trim()) {
+    const cleanWallet = walletNumber
+      .trim()
+      .replace(/[\u0660-\u0669]/g, (c) => String(c.charCodeAt(0) - 0x0660))
+      .replace(/[\u06F0-\u06F9]/g, (c) => String(c.charCodeAt(0) - 0x06f0));
+    if (!/^[0-9]{8,16}$/.test(cleanWallet)) {
       toast.error('الرجاء إدخال رقم المحفظة');
       return;
     }
-    onSubmit(val, walletNumber.trim());
+    onSubmit(val, cleanWallet);
   }
 
   return (

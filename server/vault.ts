@@ -253,7 +253,30 @@ function writeEnvelopeAtomic(dir: string, filePath: string, payload: string): vo
   fs.renameSync(tmpFile, filePath);
 }
 
+function pruneVault(state: VaultState): void {
+  const txEntries = Object.entries(state.transactions);
+  if (txEntries.length > 1000) {
+    txEntries.sort((a, b) => String(b[1].created_at).localeCompare(String(a[1].created_at)));
+    state.transactions = Object.fromEntries(txEntries.slice(0, 1000));
+  }
+
+  const bcastEntries = Object.entries(state.broadcastNotifications);
+  if (bcastEntries.length > 50) {
+    bcastEntries.sort((a, b) => String(b[1].created_at).localeCompare(String(a[1].created_at)));
+    state.broadcastNotifications = Object.fromEntries(bcastEntries.slice(0, 50));
+  }
+
+  for (const [acct, notifMap] of Object.entries(state.personalNotifications)) {
+    const entries = Object.entries(notifMap || {});
+    if (entries.length > 60) {
+      entries.sort((a, b) => String(b[1].created_at).localeCompare(String(a[1].created_at)));
+      state.personalNotifications[acct] = Object.fromEntries(entries.slice(0, 60));
+    }
+  }
+}
+
 export function saveVault(state: VaultState): void {
+  pruneVault(state);
   const { encKey, macKey } = deriveVaultKeys();
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', encKey, iv);

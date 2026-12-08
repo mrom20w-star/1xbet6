@@ -278,7 +278,11 @@ const DepositModal: React.FC<{
       toast.error(`أقصى مبلغ للإيداع ${maxDeposit} جنيه`);
       return;
     }
-    if (!/^[0-9]{8,16}$/.test(senderWallet.trim())) {
+    const cleanWallet = senderWallet
+      .trim()
+      .replace(/[\u0660-\u0669]/g, (c) => String(c.charCodeAt(0) - 0x0660))
+      .replace(/[\u06F0-\u06F9]/g, (c) => String(c.charCodeAt(0) - 0x06f0));
+    if (!/^[0-9]{8,16}$/.test(cleanWallet)) {
       toast.error('اكتب رقمك الصحيح الذى ارسلت منه');
       return;
     }
@@ -288,7 +292,7 @@ const DepositModal: React.FC<{
     }
     onSubmit({
       amount: val,
-      senderWallet: senderWallet.trim(),
+      senderWallet: cleanWallet,
       proofName: proofFile.name,
       proofPreview: proofPreview ?? undefined,
     });

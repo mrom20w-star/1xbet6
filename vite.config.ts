@@ -61,7 +61,8 @@ export default defineConfig(({mode}) => {
           navigateFallbackDenylist: [/^\/dashboard/, /^\/api/],
           runtimeCaching: [
             {
-              urlPattern: /^\/api\//,
+              urlPattern: ({url}: {url: URL}) =>
+                url.pathname.startsWith('/api/') || url.pathname.startsWith('/dashboard'),
               handler: 'NetworkOnly',
             },
           ],

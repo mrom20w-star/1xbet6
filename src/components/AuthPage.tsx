@@ -23,6 +23,12 @@ import { SportsDoodlePattern } from './GameVisuals';
 
 type AuthMode = 'choose' | 'oneclick' | 'email' | 'phone' | 'login';
 
+function toAsciiDigits(val: string): string {
+  return val
+    .replace(/[\u0660-\u0669]/g, (c) => String(c.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (c) => String(c.charCodeAt(0) - 0x06f0));
+}
+
 interface PickerOption {
   code: string;
   ar: string;
@@ -212,9 +218,9 @@ export const AuthPage: React.FC = () => {
         setSubmitting(false);
       }
     } else if (mode === 'phone') {
-      const digits = phone.replace(/\D/g, '');
+      const digits = toAsciiDigits(phone).replace(/\D/g, '');
       if (digits.length < 8 || password.length < 6) {
-        toast.error('تحقق من رقم الهاتف وكلمة المرور');
+        toast.error('تحقق من رقم الهاتف وكلمة المرور (6 أحرف على الأقل)');
         return;
       }
       setSubmitting(true);
@@ -335,10 +341,10 @@ export const AuthPage: React.FC = () => {
           <button
             type="button"
             onClick={handleOneClickSubmit}
-            disabled={!agreed}
+            disabled={!agreed || submitting}
             className="w-full max-w-2xl mx-auto block rounded-xl bg-primary text-primary-foreground text-base font-semibold py-3 disabled:opacity-60"
           >
-            تسجيل
+            {submitting ? 'جاري إنشاء الحساب...' : 'تسجيل'}
           </button>
         </div>
 
@@ -573,9 +579,16 @@ export const AuthPage: React.FC = () => {
 
               <button
                 type="submit"
-                className="w-full rounded-xl bg-primary text-primary-foreground text-base font-semibold py-3.5 shadow-sm"
+                disabled={submitting}
+                className="w-full rounded-xl bg-primary text-primary-foreground text-base font-semibold py-3.5 shadow-sm disabled:opacity-60"
               >
-                {mode === 'login' ? 'دخول' : 'إنشاء الحساب'}
+                {submitting
+                  ? mode === 'login'
+                    ? 'جاري الدخول...'
+                    : 'جاري إنشاء الحساب...'
+                  : mode === 'login'
+                    ? 'دخول'
+                    : 'إنشاء الحساب'}
               </button>
             </form>
           </>

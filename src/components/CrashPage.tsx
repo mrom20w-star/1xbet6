@@ -1,11 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowRight, History, Plus, User, X } from 'lucide-react';
-import { ref, set } from 'firebase/database';
 import crashPlaneImg from '../assets/images/crash-plane.png';
 import { useApp } from '../context/AppContext';
 import { formatMoney } from '../data/platformData';
 import { generateCrashPoint, generateSimulatedBets, MAX_CRASH_POINT } from '../data/mockRounds';
-import { rtdb } from '../lib/firebase';
 import { playClickSound, playLoseSound, playWinSound } from '../utils/sound';
 import { sealVault, unsealVault } from '../utils/secureVault';
 import { SiteLogo } from './SiteLogo';
@@ -73,24 +71,6 @@ function maskAccountLabel(value: string, fallbackSeed?: string | number): string
     digits = String(Math.abs(hash) % 100).padStart(2, '0');
   }
   return digits ? `${'*'.repeat(9)}${digits.slice(-2)}` : '—';
-}
-
-function syncCrashLiveRtdb(payload: {
-  roundNumber: number;
-  phase: CrashPhase;
-  crashPoint: number;
-  countdownSeconds: number;
-  startedAt: number;
-}) {
-  const mappedPhase = payload.phase === 'betting' ? 'waiting' : payload.phase;
-  set(ref(rtdb, 'crash_live/current'), {
-    roundNumber: payload.roundNumber,
-    phase: mappedPhase,
-    crashPoint: payload.crashPoint,
-    countdownSeconds: payload.countdownSeconds,
-    startedAt: payload.startedAt,
-    updatedAt: Date.now(),
-  }).catch(() => {});
 }
 
 function buildSimulatedBets(
@@ -657,16 +637,6 @@ export const CrashPage: React.FC = () => {
     }
   }, [phase, settings.crashNextPoint]);
 
-  useEffect(() => {
-    syncCrashLiveRtdb({
-      roundNumber: init.roundNumber,
-      phase: init.phase,
-      crashPoint: init.crashPoint,
-      countdownSeconds: Math.max(1, Math.ceil((WAITING_DURATION_MS - init.phaseElapsedMs) / 1000)),
-      startedAt: init.roundStartedAt,
-    });
-  }, [init.roundNumber, init.phase, init.crashPoint, init.phaseElapsedMs, init.roundStartedAt]);
-
   const cashOutSlot = useCallback(
     (slotIdx: 0 | 1, atMultiplier: number) => {
       const current = slotBetsRef.current[slotIdx];
@@ -720,14 +690,6 @@ export const CrashPage: React.FC = () => {
           setPhase('flight');
           setLiveMult(1.0);
           setFlightProgressMs(0);
-
-          syncCrashLiveRtdb({
-            roundNumber: roundNumberRef.current,
-            phase: 'flight',
-            crashPoint: crashPointRef.current,
-            countdownSeconds: 0,
-            startedAt: roundStartedAtRef.current,
-          });
         }
       } else if (currentPhase === 'flight') {
         const targetCp = crashPointRef.current;
@@ -744,14 +706,6 @@ export const CrashPage: React.FC = () => {
             setLiveMult(finalCrash);
             setCrashedMultiplier(finalCrash);
             setFlightProgressMs(elapsed);
-
-            syncCrashLiveRtdb({
-              roundNumber: roundNumberRef.current,
-              phase: 'crashed',
-              crashPoint: finalCrash,
-              countdownSeconds: 0,
-              startedAt: roundStartedAtRef.current,
-            });
 
             setSimBets((prev) =>
               prev.map((row) => {
@@ -859,14 +813,6 @@ export const CrashPage: React.FC = () => {
           const nextSim = buildSimulatedBets(nextRound, 'betting', 1.0, nextCp);
           setSimBets(nextSim.rows);
           setSimStats({ count: nextSim.totalBetsCount, basePool: nextSim.baseTotalPool });
-
-          syncCrashLiveRtdb({
-            roundNumber: nextRound,
-            phase: 'betting',
-            crashPoint: nextCp,
-            countdownSeconds: Math.ceil(WAITING_DURATION_MS / 1000),
-            startedAt: roundStartedAtRef.current,
-          });
         }
       }
 

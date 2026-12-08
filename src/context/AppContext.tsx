@@ -389,6 +389,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           // Ignore keepalive frames
         }
       };
+      playerStream.onerror = () => {
+        // Fallback 7s Bearer-authenticated polling handles sync if cookies are restricted
+        if (playerStream?.readyState === EventSource.CLOSED) {
+          playerStream.close();
+          playerStream = null;
+        }
+      };
     }
 
     const pollTimer = setInterval(refreshPlayerState, 7000);
@@ -579,15 +586,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       bonusType: string;
       promoCode?: string;
     }): Promise<{ accountNumber: string; password: string } | null> => {
+      const doPost = () =>
+        apiFetch('/api/auth/one-click', {
+          method: 'POST',
+          body: JSON.stringify({ country, currency, bonusType, promoCode }),
+        });
+
       try {
-        const doPost = () =>
-          apiFetch('/api/auth/one-click', {
-            method: 'POST',
-            body: JSON.stringify({ country, currency, bonusType, promoCode }),
-          });
-        let res = await doPost();
-        if (res.status >= 502 && res.status <= 504) {
-          await new Promise((r) => setTimeout(r, 350));
+        let res: Response;
+        try {
+          res = await doPost();
+        } catch {
+          await new Promise((r) => setTimeout(r, 400));
+          res = await doPost();
+        }
+        if (res.status >= 500) {
+          await new Promise((r) => setTimeout(r, 400));
           res = await doPost();
         }
         const data = (await res.json().catch(() => ({}))) as {
@@ -605,7 +619,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (data.snapshot) applyServerSnapshot(data.snapshot, false);
         return { accountNumber: data.accountNumber, password: data.password };
       } catch {
-        toast.error('تعذر الاتصال بالسيرفر');
+        toast.error('تعذر الاتصال بالسيرفر، حاول مرة أخرى');
         return null;
       }
     },
@@ -628,15 +642,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       country: string;
       currency: string;
     }): Promise<boolean> => {
+      const doPost = () =>
+        apiFetch('/api/auth/register', {
+          method: 'POST',
+          body: JSON.stringify({ mode, username, emailOrPhone, password, country, currency }),
+        });
+
       try {
-        const doPost = () =>
-          apiFetch('/api/auth/register', {
-            method: 'POST',
-            body: JSON.stringify({ mode, username, emailOrPhone, password, country, currency }),
-          });
-        let res = await doPost();
-        if (res.status >= 502 && res.status <= 504) {
-          await new Promise((r) => setTimeout(r, 350));
+        let res: Response;
+        try {
+          res = await doPost();
+        } catch {
+          await new Promise((r) => setTimeout(r, 400));
+          res = await doPost();
+        }
+        if (res.status >= 500) {
+          await new Promise((r) => setTimeout(r, 400));
           res = await doPost();
         }
         const data = (await res.json().catch(() => ({}))) as {
@@ -653,7 +674,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setRoute('lobby');
         return true;
       } catch {
-        toast.error('تعذر الاتصال بالسيرفر');
+        toast.error('تعذر الاتصال بالسيرفر، حاول مرة أخرى');
         return false;
       }
     },

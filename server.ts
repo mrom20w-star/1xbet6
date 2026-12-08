@@ -82,18 +82,49 @@ function persistVault(): void {
   saveVault(vault);
 }
 
-// Brute-force protection per IP
+// Brute-force protection per IP (failed login / admin auth only)
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAX_FAILED_ATTEMPTS = 8;
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 
+// Registration flood protection per IP (separate from login failures)
+const REGISTER_WINDOW_MS = 10 * 60 * 1000;
+const MAX_REGISTRATIONS_PER_WINDOW = 40;
+const registerAttempts = new Map<string, { count: number; resetAt: number }>();
+
 // General API rate-limiter per IP (sliding 1-minute window)
 const apiRateMap = new Map<string, { count: number; resetAt: number }>();
 const MAX_API_PER_MINUTE = 300;
+const MAX_SSE_CLIENTS = 500;
 
 // Active SSE subscribers
 const sseClients = new Set<Response>();
 const playerStreams = new Map<string, Set<Response>>();
+
+function hasOwn<T extends object>(obj: T | undefined | null, key: string): boolean {
+  return Boolean(obj && typeof key === 'string' && Object.prototype.hasOwnProperty.call(obj, key));
+}
+
+function getPlayer(acct: string): StoredPlayerRecord | undefined {
+  return hasOwn(vault.players, acct) ? vault.players[acct] : undefined;
+}
+
+function normalizeDigits(val: string): string {
+  return val
+    .replace(/[\u0660-\u0669]/g, (c) => String(c.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (c) => String(c.charCodeAt(0) - 0x06f0));
+}
+
+function stripUnsafeKeys(val: unknown, depth = 0): unknown {
+  if (depth > 8 || val === null || typeof val !== 'object') return val;
+  if (Array.isArray(val)) return val.map((item) => stripUnsafeKeys(item, depth + 1));
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    out[k] = stripUnsafeKeys(v, depth + 1);
+  }
+  return out;
+}
 
 function getEnvPasscode(): string {
   return process.env.ADMIN_PASSCODE?.trim() || '';
@@ -241,13 +272,13 @@ function getAuthenticatedPlayerAccount(req: Request): string | null {
   const authHeader = req.headers.authorization;
   if (authHeader?.startsWith('Bearer ')) {
     const sub = verifyPlayerToken(authHeader.slice(7).trim());
-    if (sub && vault.players[sub]) return sub;
+    if (sub && getPlayer(sub)) return sub;
   }
   const cookies = parseCookies(req);
   const cookieToken = cookies[PLAYER_COOKIE_NAME];
   if (cookieToken) {
     const sub = verifyPlayerToken(cookieToken);
-    if (sub && vault.players[sub]) return sub;
+    if (sub && getPlayer(sub)) return sub;
   }
   return null;
 }
@@ -282,6 +313,22 @@ function recordFailedAttempt(ip: string): void {
 
 function clearFailedAttempts(ip: string): void {
   loginAttempts.delete(ip);
+}
+
+function isRegisterRateLimited(ip: string): boolean {
+  const now = Date.now();
+  if (registerAttempts.size > 5000) {
+    for (const [k, v] of registerAttempts.entries()) {
+      if (now > v.resetAt) registerAttempts.delete(k);
+    }
+  }
+  const entry = registerAttempts.get(ip);
+  if (!entry || now > entry.resetAt) {
+    registerAttempts.set(ip, { count: 1, resetAt: now + REGISTER_WINDOW_MS });
+    return false;
+  }
+  entry.count += 1;
+  return entry.count > MAX_REGISTRATIONS_PER_WINDOW;
 }
 
 function normalizeHost(host: string): string {
@@ -319,24 +366,38 @@ function isTrustedOriginHost(originHostRaw: string, req: Request): boolean {
     cleanHost.startsWith('localhost') ||
     cleanHost.startsWith('127.0.0.1') ||
     cleanHost.startsWith('0.0.0.0');
-  if (isLoopbackUpstream && originHost.endsWith('.run.app')) {
+  if (
+    isLoopbackUpstream &&
+    (originHost.endsWith('.run.app') ||
+      originHost.endsWith('.web.app') ||
+      originHost.endsWith('.firebaseapp.com') ||
+      originHost.endsWith('.googleusercontent.com'))
+  ) {
     return true;
   }
 
   return false;
 }
 
-function verifySameOrigin(req: Request, res: Response, next: NextFunction): void {
+// Verifies trusted origin OR custom app header OR JSON body (blocking cross-origin CSRF while tolerating proxy header rewrites)
+function verifyAppRequest(req: Request, res: Response, next: NextFunction): void {
+  const hasAppMarker = String(req.headers['x-requested-with'] || '') === '1XBET-App';
+  const isJsonReq = Boolean(req.is('application/json'));
   const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
   const origin = req.headers.origin;
-  if (origin) {
+
+  if (origin && origin !== 'null') {
     try {
       const originHost = new URL(origin).host;
       if (!isTrustedOriginHost(originHost, req)) {
         res.status(403).json({ error: 'Cross-origin request blocked' });
         return;
       }
-      next();
+      if (hasAppMarker || isJsonReq) {
+        next();
+        return;
+      }
+      res.status(403).json({ error: 'Missing application integrity header' });
       return;
     } catch {
       res.status(403).json({ error: 'Invalid origin header' });
@@ -351,28 +412,23 @@ function verifySameOrigin(req: Request, res: Response, next: NextFunction): void
         res.status(403).json({ error: 'Cross-origin referer blocked' });
         return;
       }
-      next();
-      return;
     } catch {
       res.status(403).json({ error: 'Invalid referer header' });
       return;
     }
   }
 
+  if (hasAppMarker || (isJsonReq && secFetchSite !== 'cross-site')) {
+    next();
+    return;
+  }
+
   if (secFetchSite === 'cross-site') {
     res.status(403).json({ error: 'Cross-site request blocked' });
     return;
   }
-  next();
-}
 
-function requireCustomHeader(req: Request, res: Response, next: NextFunction): void {
-  const marker = String(req.headers['x-requested-with'] || '');
-  if (marker !== '1XBET-App') {
-    res.status(403).json({ error: 'Missing application integrity header' });
-    return;
-  }
-  next();
+  res.status(403).json({ error: 'Missing application integrity header' });
 }
 
 function requireAdminBearer(req: Request, res: Response, next: NextFunction): void {
@@ -395,7 +451,7 @@ function requirePlayerAuth(req: Request, res: Response, next: NextFunction): voi
     res.status(401).json({ error: 'يرجى تسجيل الدخول للمتابعة' });
     return;
   }
-  const player = vault.players[account];
+  const player = getPlayer(account);
   if (!player) {
     res.status(401).json({ error: 'الحساب غير موجود' });
     return;
@@ -618,22 +674,40 @@ async function createServer(): Promise<void> {
       p === '/package.json' ||
       p === '/package-lock.json' ||
       p === '/tsconfig.json' ||
+      p === '/vite.config.ts' ||
+      p === '/metadata.json' ||
+      p === '/dashboard/readme.txt' ||
+      (IS_PROD && p.startsWith('/src/')) ||
       p.endsWith('.map')
     ) {
       res.status(403).json({ error: 'Access denied' });
       return;
     }
 
+    if (req.body && typeof req.body === 'object') {
+      req.body = stripUnsafeKeys(req.body);
+    }
+
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
 
     if (req.path.startsWith('/api/')) {
       res.setHeader('Cache-Control', 'no-store');
+      if (req.method === 'OPTIONS') {
+        res.status(403).json({ error: 'Cross-origin preflight disabled' });
+        return;
+      }
       if (req.path !== '/api/platform/stream' && req.path !== '/api/player/stream') {
         const ip = getClientIp(req);
         const now = Date.now();
+        if (apiRateMap.size > 5000) {
+          for (const [k, v] of apiRateMap.entries()) {
+            if (now > v.resetAt) apiRateMap.delete(k);
+          }
+        }
         const entry = apiRateMap.get(ip);
         if (!entry || now > entry.resetAt) {
           apiRateMap.set(ip, { count: 1, resetAt: now + 60_000 });
@@ -658,6 +732,10 @@ async function createServer(): Promise<void> {
   });
 
   app.get('/api/platform/stream', (req: Request, res: Response) => {
+    if (sseClients.size >= MAX_SSE_CLIENTS) {
+      res.status(503).json({ error: 'Stream capacity reached' });
+      return;
+    }
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Connection', 'keep-alive');
@@ -689,8 +767,7 @@ async function createServer(): Promise<void> {
   // Consume single-use scheduled Crash point (requires authenticated player or admin + same-origin)
   app.post(
     '/api/platform/consume-crash-target',
-    verifySameOrigin,
-    requireCustomHeader,
+    verifyAppRequest,
     (req: Request, res: Response) => {
       const playerAcct = getAuthenticatedPlayerAccount(req);
       const authHeader = req.headers.authorization;
@@ -715,220 +792,210 @@ async function createServer(): Promise<void> {
   );
 
   // ── Player Authentication & Session APIs ────────────────────────────────────────
-  app.post(
-    '/api/auth/one-click',
-    verifySameOrigin,
-    requireCustomHeader,
-    (req: Request, res: Response) => {
-      const ip = getClientIp(req);
-      if (isRateLimited(ip)) {
-        res.status(429).json({ error: 'محاولات كثيرة، حاول لاحقاً' });
-        return;
-      }
-
-      const country =
-        typeof req.body?.country === 'string' && req.body.country.trim()
-          ? req.body.country.trim().slice(0, 8)
-          : 'EG';
-      const currency =
-        typeof req.body?.currency === 'string' && req.body.currency.trim()
-          ? req.body.currency.trim().slice(0, 8)
-          : 'EGP';
-      const bonusType =
-        typeof req.body?.bonusType === 'string' && req.body.bonusType.trim()
-          ? req.body.bonusType.trim().slice(0, 24)
-          : 'رياضة';
-
-      const accountNumber = generateUniqueAccountNumber();
-      const plainPassword = generateStrongPassword();
-      const salt = crypto.randomBytes(16).toString('hex');
-      const passwordHash = hashWithScrypt(plainPassword, salt);
-      const now = new Date().toISOString();
-
-      const record: StoredPlayerRecord = {
-        id: `usr-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
-        account_number: accountNumber,
-        username: `لاعب #${accountNumber.slice(-4)}`,
-        passwordSalt: salt,
-        passwordHash,
-        country,
-        currency,
-        balance: 0,
-        isAdmin: false,
-        isBanned: false,
-        bonusType,
-        created_at: now,
-        last_active_at: now,
-        total_deposited: 0,
-        total_withdrawn: 0,
-        pendingStakes: [],
-      };
-
-      vault.players[accountNumber] = record;
-      pushNotificationToVault(
-        accountNumber,
-        'تم إنشاء حسابك بنجاح',
-        `رقم الحساب: ${accountNumber} — رصيدك الحالي 0.00 ج.م. قم بالإيداع (الحد الأدنى ${vault.settings.minDeposit} ج.م) لبدء اللعب.`,
-        'info'
-      );
-      persistVault();
-
-      const token = issuePlayerToken(accountNumber);
-      setPlayerSessionCookie(req, res, token);
-
-      res.status(201).json({
-        token,
-        accountNumber,
-        password: plainPassword,
-        snapshot: buildPlayerSnapshot(accountNumber),
-      });
+  app.post('/api/auth/one-click', verifyAppRequest, (req: Request, res: Response) => {
+    const ip = getClientIp(req);
+    if (isRegisterRateLimited(ip)) {
+      res.status(429).json({ error: 'محاولات كثيرة، حاول لاحقاً' });
+      return;
     }
-  );
 
-  app.post(
-    '/api/auth/register',
-    verifySameOrigin,
-    requireCustomHeader,
-    (req: Request, res: Response) => {
-      const ip = getClientIp(req);
-      if (isRateLimited(ip)) {
-        res.status(429).json({ error: 'محاولات كثيرة، حاول لاحقاً' });
-        return;
-      }
+    const country =
+      typeof req.body?.country === 'string' && req.body.country.trim()
+        ? req.body.country.trim().slice(0, 8)
+        : 'EG';
+    const currency =
+      typeof req.body?.currency === 'string' && req.body.currency.trim()
+        ? req.body.currency.trim().slice(0, 8)
+        : 'EGP';
+    const bonusType =
+      typeof req.body?.bonusType === 'string' && req.body.bonusType.trim()
+        ? req.body.bonusType.trim().slice(0, 24)
+        : 'رياضة';
 
-      const mode = req.body?.mode === 'phone' ? 'phone' : 'email';
-      const username = typeof req.body?.username === 'string' ? req.body.username.trim().slice(0, 64) : '';
-      const emailOrPhone =
-        typeof req.body?.emailOrPhone === 'string' ? req.body.emailOrPhone.trim().slice(0, 120) : '';
-      const password = typeof req.body?.password === 'string' ? req.body.password : '';
-      const country =
-        typeof req.body?.country === 'string' && req.body.country.trim()
-          ? req.body.country.trim().slice(0, 8)
-          : 'EG';
-      const currency =
-        typeof req.body?.currency === 'string' && req.body.currency.trim()
-          ? req.body.currency.trim().slice(0, 8)
-          : 'EGP';
+    const accountNumber = generateUniqueAccountNumber();
+    const plainPassword = generateStrongPassword();
+    const salt = crypto.randomBytes(16).toString('hex');
+    const passwordHash = hashWithScrypt(plainPassword, salt);
+    const now = new Date().toISOString();
 
-      if (!emailOrPhone || password.length < 6 || password.length > 128) {
-        res.status(400).json({ error: 'تحقق من البيانات (كلمة المرور 6 أحرف على الأقل)' });
-        return;
-      }
+    const record: StoredPlayerRecord = {
+      id: `usr-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+      account_number: accountNumber,
+      username: `لاعب #${accountNumber.slice(-4)}`,
+      passwordSalt: salt,
+      passwordHash,
+      country,
+      currency,
+      balance: 0,
+      isAdmin: false,
+      isBanned: false,
+      bonusType,
+      created_at: now,
+      last_active_at: now,
+      total_deposited: 0,
+      total_withdrawn: 0,
+      pendingStakes: [],
+    };
 
-      const cleanId = emailOrPhone.toLowerCase();
-      const duplicate = Object.values(vault.players).find(
+    vault.players[accountNumber] = record;
+    pushNotificationToVault(
+      accountNumber,
+      'تم إنشاء حسابك بنجاح',
+      `رقم الحساب: ${accountNumber} — رصيدك الحالي 0.00 ج.م. قم بالإيداع (الحد الأدنى ${vault.settings.minDeposit} ج.م) لبدء اللعب.`,
+      'info'
+    );
+    persistVault();
+
+    const token = issuePlayerToken(accountNumber);
+    setPlayerSessionCookie(req, res, token);
+
+    res.status(201).json({
+      token,
+      accountNumber,
+      password: plainPassword,
+      snapshot: buildPlayerSnapshot(accountNumber),
+    });
+  });
+
+  app.post('/api/auth/register', verifyAppRequest, (req: Request, res: Response) => {
+    const ip = getClientIp(req);
+    if (isRegisterRateLimited(ip)) {
+      res.status(429).json({ error: 'محاولات كثيرة، حاول لاحقاً' });
+      return;
+    }
+
+    const mode = req.body?.mode === 'phone' ? 'phone' : 'email';
+    const rawUsername =
+      typeof req.body?.username === 'string' ? req.body.username.trim().slice(0, 64) : '';
+    const rawEmailOrPhone =
+      typeof req.body?.emailOrPhone === 'string' ? req.body.emailOrPhone.trim().slice(0, 120) : '';
+    const emailOrPhone =
+      mode === 'phone' ? normalizeDigits(rawEmailOrPhone).replace(/\D/g, '') : rawEmailOrPhone;
+    const username = mode === 'phone' ? normalizeDigits(rawUsername) || emailOrPhone : rawUsername;
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const country =
+      typeof req.body?.country === 'string' && req.body.country.trim()
+        ? req.body.country.trim().slice(0, 8)
+        : 'EG';
+    const currency =
+      typeof req.body?.currency === 'string' && req.body.currency.trim()
+        ? req.body.currency.trim().slice(0, 8)
+        : 'EGP';
+
+    if (!emailOrPhone || (mode === 'phone' && emailOrPhone.length < 8) || password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: 'تحقق من البيانات (كلمة المرور 6 أحرف على الأقل)' });
+      return;
+    }
+
+    const cleanId = emailOrPhone.toLowerCase();
+    const duplicate = Object.values(vault.players).find(
+      (p) =>
+        (mode === 'email' && p.email?.toLowerCase() === cleanId) ||
+        (mode === 'phone' && p.phone?.toLowerCase() === cleanId)
+    );
+    if (duplicate) {
+      res.status(409).json({ error: 'هذا البريد أو رقم الهاتف مسجل مسبقاً' });
+      return;
+    }
+
+    const accountNumber = generateUniqueAccountNumber();
+    const salt = crypto.randomBytes(16).toString('hex');
+    const passwordHash = hashWithScrypt(password, salt);
+    const now = new Date().toISOString();
+
+    const record: StoredPlayerRecord = {
+      id: `usr-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+      account_number: accountNumber,
+      username: username || emailOrPhone,
+      passwordSalt: salt,
+      passwordHash,
+      email: mode === 'email' ? emailOrPhone : '',
+      phone: mode === 'phone' ? emailOrPhone : '',
+      country,
+      currency,
+      balance: 0,
+      isAdmin: false,
+      isBanned: false,
+      created_at: now,
+      last_active_at: now,
+      total_deposited: 0,
+      total_withdrawn: 0,
+      pendingStakes: [],
+    };
+
+    vault.players[accountNumber] = record;
+    pushNotificationToVault(
+      accountNumber,
+      `مرحباً بك في ${vault.settings.platformName || '1XBET'}`,
+      `رقم حسابك: ${accountNumber}. رصيدك الحالي 0.00 ج.م — قم بالإيداع (الحد الأدنى ${vault.settings.minDeposit} ج.م) لبدء اللعب.`,
+      'info'
+    );
+    persistVault();
+
+    const token = issuePlayerToken(accountNumber);
+    setPlayerSessionCookie(req, res, token);
+
+    res.status(201).json({
+      token,
+      snapshot: buildPlayerSnapshot(accountNumber),
+    });
+  });
+
+  app.post('/api/auth/login', verifyAppRequest, (req: Request, res: Response) => {
+    const ip = getClientIp(req);
+    if (isRateLimited(ip)) {
+      res.status(429).json({ error: 'تم حظر المحاولات مؤقتاً لكثرة المحاولات الخاطئة' });
+      return;
+    }
+
+    const rawIdentifier =
+      typeof req.body?.identifier === 'string' ? normalizeDigits(req.body.identifier.trim()) : '';
+    const identifier = rawIdentifier.toLowerCase();
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!identifier || !password) {
+      res.status(400).json({ error: 'أدخل بيانات الدخول وكلمة المرور' });
+      return;
+    }
+
+    const found =
+      getPlayer(rawIdentifier) ||
+      Object.values(vault.players).find(
         (p) =>
-          (mode === 'email' && p.email?.toLowerCase() === cleanId) ||
-          (mode === 'phone' && p.phone?.toLowerCase() === cleanId)
+          p.account_number.toLowerCase() === identifier ||
+          p.email?.toLowerCase() === identifier ||
+          p.phone?.toLowerCase() === identifier ||
+          p.username.toLowerCase() === identifier
       );
-      if (duplicate) {
-        res.status(409).json({ error: 'هذا البريد أو رقم الهاتف مسجل مسبقاً' });
-        return;
-      }
 
-      const accountNumber = generateUniqueAccountNumber();
-      const salt = crypto.randomBytes(16).toString('hex');
-      const passwordHash = hashWithScrypt(password, salt);
-      const now = new Date().toISOString();
-
-      const record: StoredPlayerRecord = {
-        id: `usr-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
-        account_number: accountNumber,
-        username: username || emailOrPhone,
-        passwordSalt: salt,
-        passwordHash,
-        email: mode === 'email' ? emailOrPhone : '',
-        phone: mode === 'phone' ? emailOrPhone : '',
-        country,
-        currency,
-        balance: 0,
-        isAdmin: false,
-        isBanned: false,
-        created_at: now,
-        last_active_at: now,
-        total_deposited: 0,
-        total_withdrawn: 0,
-        pendingStakes: [],
-      };
-
-      vault.players[accountNumber] = record;
-      pushNotificationToVault(
-        accountNumber,
-        `مرحباً بك في ${vault.settings.platformName || '1XBET'}`,
-        `رقم حسابك: ${accountNumber}. رصيدك الحالي 0.00 ج.م — قم بالإيداع (الحد الأدنى ${vault.settings.minDeposit} ج.م) لبدء اللعب.`,
-        'info'
-      );
-      persistVault();
-
-      const token = issuePlayerToken(accountNumber);
-      setPlayerSessionCookie(req, res, token);
-
-      res.status(201).json({
-        token,
-        snapshot: buildPlayerSnapshot(accountNumber),
-      });
+    if (
+      !found ||
+      !verifyScrypt(password, { salt: found.passwordSalt, hashHex: found.passwordHash })
+    ) {
+      recordFailedAttempt(ip);
+      res.status(401).json({ error: 'بيانات الدخول أو كلمة المرور غير صحيحة' });
+      return;
     }
-  );
 
-  app.post(
-    '/api/auth/login',
-    verifySameOrigin,
-    requireCustomHeader,
-    (req: Request, res: Response) => {
-      const ip = getClientIp(req);
-      if (isRateLimited(ip)) {
-        res.status(429).json({ error: 'تم حظر المحاولات مؤقتاً لكثرة المحاولات الخاطئة' });
-        return;
-      }
-
-      const identifier =
-        typeof req.body?.identifier === 'string' ? req.body.identifier.trim().toLowerCase() : '';
-      const password = typeof req.body?.password === 'string' ? req.body.password : '';
-
-      if (!identifier || !password) {
-        res.status(400).json({ error: 'أدخل بيانات الدخول وكلمة المرور' });
-        return;
-      }
-
-      const found =
-        vault.players[req.body.identifier.trim()] ||
-        Object.values(vault.players).find(
-          (p) =>
-            p.account_number.toLowerCase() === identifier ||
-            p.email?.toLowerCase() === identifier ||
-            p.phone?.toLowerCase() === identifier ||
-            p.username.toLowerCase() === identifier
-        );
-
-      if (
-        !found ||
-        !verifyScrypt(password, { salt: found.passwordSalt, hashHex: found.passwordHash })
-      ) {
-        recordFailedAttempt(ip);
-        res.status(401).json({ error: 'بيانات الدخول أو كلمة المرور غير صحيحة' });
-        return;
-      }
-
-      if (found.isBanned) {
-        res.status(403).json({ error: 'تم تعليق هذا الحساب من لوحة الإدارة' });
-        return;
-      }
-
-      clearFailedAttempts(ip);
-      found.last_active_at = new Date().toISOString();
-      persistVault();
-
-      const token = issuePlayerToken(found.account_number);
-      setPlayerSessionCookie(req, res, token);
-
-      res.json({
-        token,
-        snapshot: buildPlayerSnapshot(found.account_number),
-      });
+    if (found.isBanned) {
+      res.status(403).json({ error: 'تم تعليق هذا الحساب من لوحة الإدارة' });
+      return;
     }
-  );
 
-  app.post('/api/auth/logout', verifySameOrigin, requireCustomHeader, (req: Request, res: Response) => {
+    clearFailedAttempts(ip);
+    found.last_active_at = new Date().toISOString();
+    persistVault();
+
+    const token = issuePlayerToken(found.account_number);
+    setPlayerSessionCookie(req, res, token);
+
+    res.json({
+      token,
+      snapshot: buildPlayerSnapshot(found.account_number),
+    });
+  });
+
+  app.post('/api/auth/logout', verifyAppRequest, (req: Request, res: Response) => {
     clearPlayerSessionCookie(req, res);
     res.json({ ok: true });
   });
@@ -998,12 +1065,15 @@ async function createServer(): Promise<void> {
 
   app.post(
     '/api/player/deposit',
-    verifySameOrigin,
-    requireCustomHeader,
+    verifyAppRequest,
     requirePlayerAuth,
     (req: Request, res: Response) => {
       const acct = (req as Request & { playerAccount: string }).playerAccount;
-      const player = vault.players[acct];
+      const player = getPlayer(acct);
+      if (!player) {
+        res.status(401).json({ error: 'الحساب غير موجود' });
+        return;
+      }
 
       const pending = Object.values(vault.deposits).find(
         (d) => d.account_number === acct && d.status === 'pending'
@@ -1029,7 +1099,7 @@ async function createServer(): Promise<void> {
       }
 
       const senderWallet =
-        typeof req.body?.senderWallet === 'string' ? req.body.senderWallet.trim() : '';
+        typeof req.body?.senderWallet === 'string' ? normalizeDigits(req.body.senderWallet.trim()) : '';
       if (!/^[0-9]{8,16}$/.test(senderWallet)) {
         res.status(400).json({ error: 'رقم المحفظة المرسل منها غير صالح' });
         return;
@@ -1075,12 +1145,15 @@ async function createServer(): Promise<void> {
 
   app.post(
     '/api/player/withdraw',
-    verifySameOrigin,
-    requireCustomHeader,
+    verifyAppRequest,
     requirePlayerAuth,
     (req: Request, res: Response) => {
       const acct = (req as Request & { playerAccount: string }).playerAccount;
-      const player = vault.players[acct];
+      const player = getPlayer(acct);
+      if (!player) {
+        res.status(401).json({ error: 'الحساب غير موجود' });
+        return;
+      }
 
       const pending = Object.values(vault.withdrawals).find(
         (w) => w.account_number === acct && w.status === 'pending'
@@ -1119,7 +1192,7 @@ async function createServer(): Promise<void> {
       }
 
       const walletNumber =
-        typeof req.body?.walletNumber === 'string' ? req.body.walletNumber.trim() : '';
+        typeof req.body?.walletNumber === 'string' ? normalizeDigits(req.body.walletNumber.trim()) : '';
       if (!/^[0-9]{8,16}$/.test(walletNumber)) {
         res.status(400).json({ error: 'رقم المحفظة المستلمة غير صالح' });
         return;
@@ -1157,8 +1230,7 @@ async function createServer(): Promise<void> {
   // Server-authoritative game bet / cashout ledger
   app.post(
     '/api/player/game-tx',
-    verifySameOrigin,
-    requireCustomHeader,
+    verifyAppRequest,
     requirePlayerAuth,
     (req: Request, res: Response) => {
       if (vault.settings.maintenanceMode) {
@@ -1219,8 +1291,7 @@ async function createServer(): Promise<void> {
 
   app.post(
     '/api/player/notifications/read',
-    verifySameOrigin,
-    requireCustomHeader,
+    verifyAppRequest,
     requirePlayerAuth,
     (req: Request, res: Response) => {
       const acct = (req as Request & { playerAccount: string }).playerAccount;
@@ -1247,44 +1318,35 @@ async function createServer(): Promise<void> {
     res.json({ configured: mode !== 'unclaimed', mode });
   });
 
-  app.post(
-    '/api/admin/bootstrap',
-    verifySameOrigin,
-    requireCustomHeader,
-    (req: Request, res: Response) => {
-      const ip = getClientIp(req);
-      if (isRateLimited(ip)) {
-        res.status(429).json({ error: 'محاولات كثيرة، حاول لاحقاً' });
-        return;
-      }
-
-      if (getEnvPasscode() || vault.claimedAdminCredential) {
-        res.status(409).json({ error: 'تم تأمين كلمة مرور الإدارة مسبقاً' });
-        return;
-      }
-
-      const password = typeof req.body?.password === 'string' ? req.body.password : '';
-      if (password.length < 8 || password.length > 128) {
-        res.status(400).json({ error: 'كلمة المرور يجب أن تكون 8 أحرف على الأقل' });
-        return;
-      }
-
-      const salt = crypto.randomBytes(16).toString('hex');
-      const hashHex = hashWithScrypt(password, salt);
-      vault.claimedAdminCredential = { salt, hashHex };
-      persistVault();
-      clearFailedAttempts(ip);
-
-      const token = issueAdminToken();
-      res.status(201).json({ token, mode: 'claimed' });
+  app.post('/api/admin/bootstrap', verifyAppRequest, (req: Request, res: Response) => {
+    const ip = getClientIp(req);
+    if (isRateLimited(ip)) {
+      res.status(429).json({ error: 'محاولات كثيرة، حاول لاحقاً' });
+      return;
     }
-  );
 
-  app.post(
-    '/api/admin/login',
-    verifySameOrigin,
-    requireCustomHeader,
-    (req: Request, res: Response) => {
+    if (getEnvPasscode() || vault.claimedAdminCredential) {
+      res.status(409).json({ error: 'تم تأمين كلمة مرور الإدارة مسبقاً' });
+      return;
+    }
+
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (password.length < 8 || password.length > 128) {
+      res.status(400).json({ error: 'كلمة المرور يجب أن تكون 8 أحرف على الأقل' });
+      return;
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hashHex = hashWithScrypt(password, salt);
+    vault.claimedAdminCredential = { salt, hashHex };
+    persistVault();
+    clearFailedAttempts(ip);
+
+    const token = issueAdminToken();
+    res.status(201).json({ token, mode: 'claimed' });
+  });
+
+  app.post('/api/admin/login', verifyAppRequest, (req: Request, res: Response) => {
       const ip = getClientIp(req);
       if (isRateLimited(ip)) {
         res.status(429).json({ error: 'تم حظر المحاولات مؤقتاً لكثرة المحاولات الخاطئة' });
@@ -1320,7 +1382,7 @@ async function createServer(): Promise<void> {
     }
   );
 
-  app.post('/api/admin/logout', verifySameOrigin, requireCustomHeader, (_req: Request, res: Response) => {
+  app.post('/api/admin/logout', verifyAppRequest, (_req: Request, res: Response) => {
     res.json({ ok: true });
   });
 
@@ -1349,8 +1411,7 @@ async function createServer(): Promise<void> {
 
   app.post(
     '/api/admin/settings',
-    verifySameOrigin,
-    requireCustomHeader,
+    verifyAppRequest,
     requireAdminBearer,
     (req: Request, res: Response) => {
       const body = req.body;
@@ -1373,8 +1434,7 @@ async function createServer(): Promise<void> {
 
   app.post(
     '/api/admin/players/create',
-    verifySameOrigin,
-    requireCustomHeader,
+    verifyAppRequest,
     requireAdminBearer,
     (req: Request, res: Response) => {
       const username = typeof req.body?.username === 'string' ? req.body.username.trim().slice(0, 64) : '';
@@ -1382,8 +1442,9 @@ async function createServer(): Promise<void> {
         res.status(400).json({ error: 'اسم المستخدم مطلوب' });
         return;
       }
-      const requestedId = typeof req.body?.accountNumber === 'string' ? req.body.accountNumber.trim() : '';
-      if (requestedId && (!/^[A-Za-z0-9_-]{4,24}$/.test(requestedId) || vault.players[requestedId])) {
+      const requestedId =
+        typeof req.body?.accountNumber === 'string' ? normalizeDigits(req.body.accountNumber.trim()) : '';
+      if (requestedId && (!/^[A-Za-z0-9_-]{4,24}$/.test(requestedId) || getPlayer(requestedId))) {
         res.status(400).json({ error: 'رقم الحساب غير صالح أو مستخدم مسبقاً' });
         return;
       }
@@ -1424,8 +1485,7 @@ async function createServer(): Promise<void> {
 
   app.post(
     '/api/admin/players/balance',
-    verifySameOrigin,
-    requireCustomHeader,
+    verifyAppRequest,
     requireAdminBearer,
     (req: Request, res: Response) => {
       const accountNumber =
@@ -1434,7 +1494,7 @@ async function createServer(): Promise<void> {
       const amount = Number(req.body?.amount);
       const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 200) : '';
 
-      const player = vault.players[accountNumber];
+      const player = getPlayer(accountNumber);
       if (!player) {
         res.status(404).json({ error: 'رقم الحساب (ID) غير مسجل في النظام' });
         return;
@@ -1483,13 +1543,12 @@ async function createServer(): Promise<void> {
 
   app.post(
     '/api/admin/players/update',
-    verifySameOrigin,
-    requireCustomHeader,
+    verifyAppRequest,
     requireAdminBearer,
     (req: Request, res: Response) => {
       const accountNumber =
         typeof req.body?.accountNumber === 'string' ? req.body.accountNumber.trim() : '';
-      const player = vault.players[accountNumber];
+      const player = getPlayer(accountNumber);
       if (!player) {
         res.status(404).json({ error: 'اللاعب غير موجود' });
         return;
@@ -1502,7 +1561,7 @@ async function createServer(): Promise<void> {
         player.email = req.body.email.trim().slice(0, 120);
       }
       if (typeof req.body?.phone === 'string') {
-        player.phone = req.body.phone.trim().slice(0, 32);
+        player.phone = normalizeDigits(req.body.phone.trim()).slice(0, 32);
       }
       if (typeof req.body?.country === 'string' && req.body.country.trim()) {
         player.country = req.body.country.trim().slice(0, 8);
@@ -1534,13 +1593,12 @@ async function createServer(): Promise<void> {
 
   app.post(
     '/api/admin/players/ban',
-    verifySameOrigin,
-    requireCustomHeader,
+    verifyAppRequest,
     requireAdminBearer,
     (req: Request, res: Response) => {
       const account = typeof req.body?.accountNumber === 'string' ? req.body.accountNumber.trim() : '';
       const banned = Boolean(req.body?.banned);
-      const player = vault.players[account];
+      const player = getPlayer(account);
       if (!player) {
         res.status(404).json({ error: 'رقم الحساب غير موجود' });
         return;
@@ -1555,13 +1613,12 @@ async function createServer(): Promise<void> {
 
   app.post(
     '/api/admin/players/delete',
-    verifySameOrigin,
-    requireCustomHeader,
+    verifyAppRequest,
     requireAdminBearer,
     (req: Request, res: Response) => {
       const accountNumber =
         typeof req.body?.accountNumber === 'string' ? req.body.accountNumber.trim() : '';
-      if (!vault.players[accountNumber]) {
+      if (!getPlayer(accountNumber)) {
         res.status(404).json({ error: 'اللاعب غير موجود' });
         return;
       }
@@ -1575,13 +1632,12 @@ async function createServer(): Promise<void> {
 
   app.post(
     '/api/admin/deposits/review',
-    verifySameOrigin,
-    requireCustomHeader,
+    verifyAppRequest,
     requireAdminBearer,
     (req: Request, res: Response) => {
       const depId = typeof req.body?.depId === 'string' ? req.body.depId.trim() : '';
       const status = req.body?.status === 'approved' ? 'approved' : req.body?.status === 'rejected' ? 'rejected' : '';
-      const dep = vault.deposits[depId];
+      const dep = hasOwn(vault.deposits, depId) ? vault.deposits[depId] : undefined;
       if (!dep || !status) {
         res.status(404).json({ error: 'طلب الإيداع غير موجود' });
         return;
@@ -1600,7 +1656,7 @@ async function createServer(): Promise<void> {
           res.status(409).json({ error: 'تمت إضافة هذا الإيداع مسبقاً' });
           return;
         }
-        const player = vault.players[acct];
+        const player = getPlayer(acct);
         if (!player) {
           res.status(404).json({ error: 'حساب اللاعب غير موجود' });
           return;
@@ -1640,13 +1696,12 @@ async function createServer(): Promise<void> {
 
   app.post(
     '/api/admin/withdrawals/review',
-    verifySameOrigin,
-    requireCustomHeader,
+    verifyAppRequest,
     requireAdminBearer,
     (req: Request, res: Response) => {
       const wdId = typeof req.body?.wdId === 'string' ? req.body.wdId.trim() : '';
       const status = req.body?.status === 'approved' ? 'approved' : req.body?.status === 'rejected' ? 'rejected' : '';
-      const wd = vault.withdrawals[wdId];
+      const wd = hasOwn(vault.withdrawals, wdId) ? vault.withdrawals[wdId] : undefined;
       if (!wd || !status) {
         res.status(404).json({ error: 'طلب السحب غير موجود' });
         return;
@@ -1658,7 +1713,7 @@ async function createServer(): Promise<void> {
 
       const now = new Date().toISOString();
       const acct = wd.account_number;
-      const player = vault.players[acct];
+      const player = getPlayer(acct);
       wd.status = status;
       wd.reviewed_at = now;
 
@@ -1693,8 +1748,7 @@ async function createServer(): Promise<void> {
 
   app.post(
     '/api/admin/notifications/send',
-    verifySameOrigin,
-    requireCustomHeader,
+    verifyAppRequest,
     requireAdminBearer,
     (req: Request, res: Response) => {
       const target = typeof req.body?.target === 'string' ? req.body.target.trim() : '';

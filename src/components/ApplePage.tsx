@@ -1,9 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { ref, set } from 'firebase/database';
 import { ArrowLeft, Info, Plus, X } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { APPLE_MULTIPLIERS } from '../data/platformData';
-import { rtdb } from '../lib/firebase';
 import { playClickSound, playLoseSound, playWinSound } from '../utils/sound';
 import {
   AppleTileSvg,
@@ -46,14 +44,6 @@ function generateAppleLayout(): boolean[][] {
     }
     return row;
   });
-}
-
-function syncAppleLiveRtdb(accountNumber: string | undefined, payload: Record<string, unknown>) {
-  if (!accountNumber) return;
-  set(ref(rtdb, `apple_live/${accountNumber}`), {
-    ...payload,
-    updatedAt: Date.now(),
-  }).catch(() => {});
 }
 
 const MiniPredictionApple: React.FC<{ good: boolean }> = ({ good }) => (
@@ -155,13 +145,6 @@ export const ApplePage: React.FC = () => {
       layout: nextLayout,
       picks: [],
     });
-    syncAppleLiveRtdb(user?.account_number, {
-      active: true,
-      currentRow: 0,
-      bet: parsedBet,
-      layout: nextLayout,
-      multipliers: APPLE_MULTIPLIERS,
-    });
   }
 
   function pickCell(colIdx: number) {
@@ -198,13 +181,6 @@ export const ApplePage: React.FC = () => {
           });
           setRound(null);
           setShowOverlay(true);
-          syncAppleLiveRtdb(user?.account_number, {
-            active: false,
-            status: 'won',
-            currentRow: activeRowIdx,
-            bet: round.bet,
-            layout: nextLayout,
-          });
         } else {
           playWinSound();
           setRound({
@@ -212,13 +188,6 @@ export const ApplePage: React.FC = () => {
             layout: nextLayout,
             currentRow: activeRowIdx + 1,
             picks: nextPicks,
-          });
-          syncAppleLiveRtdb(user?.account_number, {
-            active: true,
-            currentRow: activeRowIdx + 1,
-            bet: round.bet,
-            layout: nextLayout,
-            multipliers: APPLE_MULTIPLIERS,
           });
         }
       } else {
@@ -233,13 +202,6 @@ export const ApplePage: React.FC = () => {
         });
         setRound(null);
         window.setTimeout(() => setShowOverlay(true), 450);
-        syncAppleLiveRtdb(user?.account_number, {
-          active: false,
-          status: 'lost',
-          currentRow: activeRowIdx,
-          bet: round.bet,
-          layout: nextLayout,
-        });
       }
     }, 850);
   }
@@ -261,13 +223,6 @@ export const ApplePage: React.FC = () => {
     });
     setRound(null);
     setShowOverlay(true);
-    syncAppleLiveRtdb(user?.account_number, {
-      active: false,
-      status: 'won',
-      currentRow: round.currentRow,
-      bet: round.bet,
-      layout: round.layout,
-    });
   }
 
   return (
