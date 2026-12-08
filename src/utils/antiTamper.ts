@@ -5,12 +5,14 @@ import {
   FIXED_WALLET_VALUES,
   PAYMENT_METHODS,
 } from '../data/platformData';
-import { unsealVault } from './secureVault';
+import { sealVault, unsealVault } from './secureVault';
 
 let initialized = false;
+let deviceLocked = false;
 const LEGACY_KEYS = ['ziko_5fa27_platform_state_v1'];
 const PREFS_KEY = 'zk5f27_ui_prefs_v3';
 const STATIC_VAULT_KEY = 'zk_static_vault_v4';
+const DEVICE_PERM_LOCK_KEY = 'zk_dev_perm_v1';
 
 function isAuthorizedScriptSrc(src: string): boolean {
   if (!src) return true;
@@ -22,11 +24,111 @@ function isAuthorizedScriptSrc(src: string): boolean {
   }
 }
 
+function renderPermanentDeviceBlockScreen(): void {
+  if (typeof document === 'undefined' || !document.body) return;
+  if (document.getElementById('zk-perm-ban-screen')) return;
+
+  const overlay = document.createElement('div');
+  overlay.id = 'zk-perm-ban-screen';
+  overlay.setAttribute('dir', 'rtl');
+  overlay.className =
+    'fixed inset-0 z-[99999] flex items-center justify-center bg-[#081018] text-white p-6 text-center font-sans';
+
+  const card = document.createElement('div');
+  card.className =
+    'max-w-md w-full rounded-2xl border border-red-500 bg-[#111d2b] p-7 shadow-2xl';
+
+  const title = document.createElement('h1');
+  title.className = 'text-xl font-extrabold text-red-400 mb-3';
+  title.textContent = 'تم حظر هذا الجهاز نهائياً';
+
+  const body = document.createElement('p');
+  body.className = 'text-sm text-slate-300 leading-7';
+  body.textContent =
+    'تم رصد محاولة عبث أو استخدام أدوات غير مصرح بها، وتم حظر جهازك نهائياً من الدخول إلى المنصة.';
+
+  card.appendChild(title);
+  card.appendChild(body);
+  overlay.appendChild(card);
+
+  const root = document.getElementById('root');
+  if (root) {
+    root.replaceChildren();
+  }
+  document.body.appendChild(overlay);
+}
+
+function persistDeviceLockRecord(reason: string): void {
+  try {
+    localStorage.setItem(
+      DEVICE_PERM_LOCK_KEY,
+      sealVault({ locked: true, reason, ts: Date.now() })
+    );
+  } catch {
+    // Ignore restricted storage
+  }
+}
+
+function lockDevicePermanently(reason: string): void {
+  deviceLocked = true;
+  persistDeviceLockRecord(reason);
+  try {
+    localStorage.removeItem(PREFS_KEY);
+  } catch {
+    // ignore
+  }
+  if (document.body) {
+    renderPermanentDeviceBlockScreen();
+  } else {
+    document.addEventListener('DOMContentLoaded', () => renderPermanentDeviceBlockScreen(), {
+      once: true,
+    });
+  }
+}
+
+function checkExistingDeviceLock(): boolean {
+  try {
+    const raw = localStorage.getItem(DEVICE_PERM_LOCK_KEY);
+    if (!raw) return false;
+    const parsed = unsealVault<{ locked?: boolean }>(raw);
+    if (!parsed || parsed.locked === true) {
+      lockDevicePermanently('persisted_device_lock');
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export function isDeviceLocked(): boolean {
+  return deviceLocked;
+}
+
+export function inspectSecurityBlockResponse(res: Response): void {
+  if (res.status !== 403) return;
+  const ct = String(res.headers.get('content-type') || '').toLowerCase();
+  if (!ct.includes('application/json')) return;
+  res
+    .clone()
+    .json()
+    .then((data: unknown) => {
+      if (data && typeof data === 'object' && (data as { deviceBlocked?: boolean }).deviceBlocked === true) {
+        lockDevicePermanently('server_device_ban');
+      }
+    })
+    .catch(() => {});
+}
+
 export function initAntiTamper(): void {
   if (initialized || typeof window === 'undefined' || typeof document === 'undefined') {
     return;
   }
   initialized = true;
+
+  if (checkExistingDeviceLock()) {
+    return;
+  }
 
   // Purge any legacy client-side state keys so balances/accounts live strictly in encrypted vaults
   try {
@@ -48,8 +150,14 @@ export function initAntiTamper(): void {
     // Already frozen
   }
 
-  // Detect and wipe tampered encrypted client storage values immediately
+  // Detect and lock permanently on tampered encrypted client storage values
   window.addEventListener('storage', (ev) => {
+    if (ev.key === DEVICE_PERM_LOCK_KEY) {
+      if (deviceLocked || !ev.newValue || !unsealVault(ev.newValue)) {
+        lockDevicePermanently('lock_tamper');
+      }
+      return;
+    }
     if ((ev.key === PREFS_KEY || ev.key === STATIC_VAULT_KEY) && ev.newValue) {
       if (!unsealVault(ev.newValue)) {
         try {
@@ -57,6 +165,7 @@ export function initAntiTamper(): void {
         } catch {
           // ignore
         }
+        lockDevicePermanently('storage_tamper');
       }
     }
   });
@@ -65,6 +174,7 @@ export function initAntiTamper(): void {
   if (typeof MutationObserver !== 'undefined' && document.documentElement) {
     const scrubNode = (node: Node) => {
       if (!(node instanceof Element)) return;
+      if (node.id === 'zk-perm-ban-screen') return;
       const tag = node.tagName;
       if (tag === 'OBJECT' || tag === 'EMBED' || tag === 'IFRAME') {
         node.remove();
@@ -74,6 +184,7 @@ export function initAntiTamper(): void {
         const src = node.getAttribute('src') || '';
         if (src && !isAuthorizedScriptSrc(src)) {
           node.remove();
+          lockDevicePermanently('dom_script_injection');
           return;
         }
       }
@@ -83,6 +194,7 @@ export function initAntiTamper(): void {
           const src = el.getAttribute('src') || '';
           if (src && !isAuthorizedScriptSrc(src)) {
             el.remove();
+            lockDevicePermanently('dom_script_injection');
           }
         });
       }

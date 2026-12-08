@@ -10,6 +10,7 @@ import {
   WithdrawalRequest,
 } from '../types';
 import { FIXED_WALLET_VALUES, PAYMENT_METHODS } from '../data/platformData';
+import { inspectSecurityBlockResponse, isDeviceLocked } from '../utils/antiTamper';
 import { sealVault, unsealVault } from '../utils/secureVault';
 import {
   STATIC_VAULT_KEY,
@@ -221,7 +222,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return res.ok && !ct.includes('application/json');
   }, []);
 
-  const apiFetch = useCallback((url: string, init: RequestInit = {}) => {
+  const apiFetch = useCallback(async (url: string, init: RequestInit = {}) => {
+    if (isDeviceLocked()) {
+      return new Response(
+        JSON.stringify({ error: 'تم حظر هذا الجهاز نهائياً', banned: true, deviceBlocked: true }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
     const headers = new Headers(init.headers);
     headers.set('X-Requested-With', '1XBET-App');
     if (init.body && !headers.has('Content-Type')) {
@@ -230,12 +237,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (playerTokenRef.current && !headers.has('Authorization')) {
       headers.set('Authorization', `Bearer ${playerTokenRef.current}`);
     }
-    return fetch(url, {
+    const res = await fetch(url, {
       ...init,
       headers,
       credentials: 'same-origin',
       cache: 'no-store',
     });
+    inspectSecurityBlockResponse(res);
+    return res;
   }, []);
 
   const applyServerSnapshot = useCallback(

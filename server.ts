@@ -78,14 +78,41 @@ const LOCKED_PAYMENT_METHODS = Object.freeze([
 const ALLOWED_METHOD_MAP = new Map(LOCKED_PAYMENT_METHODS.map((m) => [m.key, m]));
 const SAFE_DATA_IMAGE_RE = /^data:image\/(png|jpe?g|webp);base64,[A-Za-z0-9+/=]+$/;
 const PLAYER_COOKIE_NAME = 'zk_psess';
+const DEVICE_LOCK_COOKIE = 'zk_dev_lock';
+const DEVICE_BAN_MAX_AGE = 10 * 365 * 24 * 60 * 60;
 
 function persistVault(): void {
   saveVault(vault);
 }
 
+let lastBanFlushAt = 0;
+let banFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+function persistBanVault(forceImmediate = false): void {
+  const now = Date.now();
+  if (forceImmediate || now - lastBanFlushAt >= 300) {
+    lastBanFlushAt = now;
+    if (banFlushTimer) {
+      clearTimeout(banFlushTimer);
+      banFlushTimer = null;
+    }
+    persistVault();
+    return;
+  }
+  if (!banFlushTimer) {
+    banFlushTimer = setTimeout(() => {
+      banFlushTimer = null;
+      lastBanFlushAt = Date.now();
+      persistVault();
+    }, 800);
+    banFlushTimer.unref?.();
+  }
+}
+
 // Brute-force protection per IP (failed login / admin auth only)
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAX_FAILED_ATTEMPTS = 8;
+const MAX_ADMIN_FAILED_ATTEMPTS = 5;
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 
 // Registration & financial spam protection per IP (separate from login failures)
@@ -99,12 +126,12 @@ const MAX_FIN_ACTIONS_PER_WINDOW = 15;
 const apiRateMap = new Map<string, { count: number; resetAt: number }>();
 const MAX_API_PER_MINUTE = 300;
 const MAX_SSE_CLIENTS = 500;
-const MAX_TRACKED_IPS = 5000;
+const MAX_TRACKED_IPS = 10000;
 
-// Scanner, crawler, fuzzer & automated abuse-bot IP shield
+// Scanner, crawler, fuzzer, stress-tool & automated abuse-bot IP + Device shield
 const scannerStrikes = new Map<string, { count: number; bannedUntil: number }>();
 const SCANNER_UA_RE =
-  /(sqlmap|nikto|nuclei|zgrab|masscan|zmap|gobuster|dirbuster|dirsearch|ffuf|wfuzz|hydra|medusa|patator|acunetix|nessus|openvas|nmap|feroxbuster|wpscan|jaeles|burpsuite|owasp|zaproxy|qualys|rapid7|netsparker|appscan|w3af|arachni|skipfish|commix|xsstrike|dalfox|havij|httrack|webcopier|teleport|scrapy|headlesschrome|phantomjs|playwright|puppeteer|selenium|python-requests|python-urllib|aiohttp|go-http-client|libwww-perl|curl\/|wget\/|ahrefsbot|semrushbot|mj12bot|dotbot|petalbot|bytespider|gptbot|ccbot|claudebot|googlebot|bingbot|yandex|baiduspider|duckduckbot|exabot|censys|shodan)/i;
+  /(sqlmap|nikto|nuclei|zgrab|masscan|zmap|gobuster|dirbuster|dirsearch|ffuf|wfuzz|hydra|medusa|patator|acunetix|nessus|openvas|nmap|feroxbuster|wpscan|jaeles|burpsuite|owasp|zaproxy|qualys|rapid7|netsparker|appscan|w3af|arachni|skipfish|commix|xsstrike|dalfox|havij|httrack|webcopier|teleport|scrapy|headlesschrome|phantomjs|playwright|puppeteer|selenium|python-requests|python-urllib|aiohttp|go-http-client|libwww-perl|curl\/|wget\/|axios\/|node-fetch|got\/|superagent|okhttp|apache-httpclient|ruby|k6\/|locust|jmeter|wrk\/|siege|ahrefsbot|semrushbot|mj12bot|dotbot|petalbot|bytespider|gptbot|ccbot|claudebot|googlebot|bingbot|yandex|baiduspider|duckduckbot|exabot|censys|shodan|urlscan|virustotal|phishtank|netcraft|\bbot\b|crawler|spider|scraper)/i;
 const PROBE_PATH_RE =
   /(\/wp-admin|\/wp-login|\/wp-content|\/wp-includes|\/xmlrpc\.php|\/phpmyadmin|\/pma|\/cgi-bin|\/\.aws|\/\.ssh|\/\.svn|\/\.hg|\/\.bzr|\/\.ds_store|\/\.htaccess|\/\.htpasswd|\/web\.config|\/server-status|\/server-info|\/actuator|\/swagger|\/api-docs|\/graphql|\/phpinfo|\/console|\/debug|\/trace|\/metrics|\/\.well-known\/security|\.(?:php|asp|aspx|jsp|cgi|sql|bak|old|orig|swp|ini|log|yml|yaml|toml|tar|zip|gz|7z)$)/i;
 const MALICIOUS_URL_RE =
@@ -243,6 +270,28 @@ function verifyPlayerToken(token: string): string | null {
   return parsed.sub;
 }
 
+function issueDeviceLockToken(deviceId: string): string {
+  return signToken({
+    role: 'dev_lock',
+    did: deviceId,
+    iat: Date.now(),
+    exp: Date.now() + DEVICE_BAN_MAX_AGE * 1000,
+  });
+}
+
+function verifyDeviceLockToken(token: string): string | null {
+  const parsed = verifySignedToken<{ role?: string; did?: string; exp?: number }>(token);
+  if (
+    !parsed ||
+    parsed.role !== 'dev_lock' ||
+    typeof parsed.did !== 'string' ||
+    !/^dev-[a-f0-9]{16,48}$/.test(parsed.did)
+  ) {
+    return null;
+  }
+  return parsed.did;
+}
+
 function parseCookies(req: Request): Record<string, string> {
   const header = req.headers.cookie;
   const out: Record<string, string> = {};
@@ -286,7 +335,7 @@ function setPlayerSessionCookie(req: Request, res: Response, token: string): voi
     `Max-Age=${7 * 24 * 60 * 60}`,
     ...(isHttps ? ['Secure', 'SameSite=None', 'Partitioned'] : ['SameSite=Lax']),
   ];
-  res.setHeader('Set-Cookie', parts.join('; '));
+  res.append('Set-Cookie', parts.join('; '));
 }
 
 function clearPlayerSessionCookie(req: Request, res: Response): void {
@@ -298,7 +347,25 @@ function clearPlayerSessionCookie(req: Request, res: Response): void {
     'Max-Age=0',
     ...(isHttps ? ['Secure', 'SameSite=None', 'Partitioned'] : ['SameSite=Lax']),
   ];
-  res.setHeader('Set-Cookie', parts.join('; '));
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function getRequestDeviceId(req: Request): string | null {
+  const cookies = parseCookies(req);
+  const raw = cookies[DEVICE_LOCK_COOKIE];
+  return raw ? verifyDeviceLockToken(raw) : null;
+}
+
+function setDeviceLockCookie(req: Request, res: Response, deviceId: string): void {
+  const isHttps = isRequestHttps(req);
+  const parts = [
+    `${DEVICE_LOCK_COOKIE}=${encodeURIComponent(issueDeviceLockToken(deviceId))}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${DEVICE_BAN_MAX_AGE}`,
+    ...(isHttps ? ['Secure', 'SameSite=None', 'Partitioned'] : ['SameSite=Lax']),
+  ];
+  res.append('Set-Cookie', parts.join('; '));
 }
 
 function getAuthenticatedPlayerAccount(req: Request): string | null {
@@ -314,6 +381,105 @@ function getAuthenticatedPlayerAccount(req: Request): string | null {
     if (sub && getPlayer(sub)) return sub;
   }
   return null;
+}
+
+function permanentlyBanRequest(req: Request, res: Response, reason: string): void {
+  const ip = getClientIp(req);
+  if (isLoopbackIp(ip)) return;
+
+  const existingDeviceId = getRequestDeviceId(req);
+  const deviceId = existingDeviceId || `dev-${crypto.randomBytes(12).toString('hex')}`;
+  const nowIso = new Date().toISOString();
+  let changed = false;
+
+  if (!hasOwn(vault.bannedIps, ip)) {
+    vault.bannedIps[ip] = { reason, bannedAt: nowIso };
+    changed = true;
+  }
+  if (!hasOwn(vault.bannedDevices, deviceId)) {
+    vault.bannedDevices[deviceId] = { reason, bannedAt: nowIso };
+    changed = true;
+  }
+
+  const acct = getAuthenticatedPlayerAccount(req);
+  if (acct) {
+    const player = getPlayer(acct);
+    if (player && !player.isBanned) {
+      player.isBanned = true;
+      player.pendingStakes = [];
+      logAdminTx(`حظر تلقائي للجهاز والحساب المخالف ${acct}`, 0, acct, 'security-ban');
+      changed = true;
+    }
+    clearPlayerSessionCookie(req, res);
+  }
+
+  setDeviceLockCookie(req, res, deviceId);
+  if (changed) {
+    persistBanVault(true);
+  }
+}
+
+function isRequestPermanentlyBanned(req: Request, res: Response): boolean {
+  const ip = getClientIp(req);
+  if (isLoopbackIp(ip)) return false;
+
+  const ipBanned = hasOwn(vault.bannedIps, ip);
+  const existingDeviceId = getRequestDeviceId(req);
+  const devBanned = Boolean(existingDeviceId && hasOwn(vault.bannedDevices, existingDeviceId));
+
+  if (!ipBanned && !devBanned) return false;
+
+  const deviceId = existingDeviceId || `dev-${crypto.randomBytes(12).toString('hex')}`;
+  const nowIso = new Date().toISOString();
+  let changed = false;
+
+  if (!ipBanned) {
+    vault.bannedIps[ip] = { reason: 'banned_device_new_ip', bannedAt: nowIso };
+    changed = true;
+  }
+  if (!hasOwn(vault.bannedDevices, deviceId)) {
+    vault.bannedDevices[deviceId] = {
+      reason: vault.bannedIps[ip]?.reason || 'banned_ip_device_bind',
+      bannedAt: nowIso,
+    };
+    changed = true;
+  }
+
+  const acct = getAuthenticatedPlayerAccount(req);
+  if (acct) {
+    const player = getPlayer(acct);
+    if (player && !player.isBanned) {
+      player.isBanned = true;
+      player.pendingStakes = [];
+      changed = true;
+    }
+    clearPlayerSessionCookie(req, res);
+  }
+
+  setDeviceLockCookie(req, res, deviceId);
+  if (changed) {
+    persistBanVault(false);
+  }
+  return true;
+}
+
+const PERMANENT_BAN_HTML =
+  '<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>تم حظر الوصول نهائياً</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#081018;color:#fff;font-family:system-ui,sans-serif;padding:24px;text-align:center}.box{max-width:420px;background:#111d2b;border:1px solid #ef4444;border-radius:16px;padding:28px}.t{color:#f87171;font-size:20px;font-weight:800;margin-bottom:10px}.d{color:#cbd5e1;font-size:14px;line-height:1.7}</style></head><body><div class="box"><div class="t">تم حظر هذا الجهاز نهائياً</div><div class="d">تم رصد نشاط غير مصرح به وتم حظر جهازك وعنوان الاتصال نهائياً من الدخول إلى المنصة.</div></div></body></html>';
+
+function sendPermanentBanResponse(req: Request, res: Response): void {
+  const acceptsHtml =
+    !req.path.startsWith('/api/') &&
+    req.method === 'GET' &&
+    String(req.headers.accept || '').includes('text/html');
+  if (acceptsHtml) {
+    res.status(403).type('html').send(PERMANENT_BAN_HTML);
+    return;
+  }
+  res.status(403).json({
+    error: 'تم حظر هذا الجهاز نهائياً لمخالفة سياسة الأمان',
+    banned: true,
+    deviceBlocked: true,
+  });
 }
 
 function isLoopbackIp(ip: string): boolean {
@@ -448,17 +614,20 @@ function verifyAppRequest(req: Request, res: Response, next: NextFunction): void
     try {
       const originHost = new URL(origin).host;
       if (!isTrustedOriginHost(originHost, req)) {
-        res.status(403).json({ error: 'Cross-origin request blocked' });
+        permanentlyBanRequest(req, res, 'untrusted_origin');
+        sendPermanentBanResponse(req, res);
         return;
       }
       if (hasAppMarker || isJsonReq) {
         next();
         return;
       }
-      res.status(403).json({ error: 'Missing application integrity header' });
+      permanentlyBanRequest(req, res, 'missing_app_integrity_header');
+      sendPermanentBanResponse(req, res);
       return;
     } catch {
-      res.status(403).json({ error: 'Invalid origin header' });
+      permanentlyBanRequest(req, res, 'invalid_origin_header');
+      sendPermanentBanResponse(req, res);
       return;
     }
   }
@@ -467,11 +636,13 @@ function verifyAppRequest(req: Request, res: Response, next: NextFunction): void
     try {
       const refHost = new URL(req.headers.referer).host;
       if (!isTrustedOriginHost(refHost, req)) {
-        res.status(403).json({ error: 'Cross-origin referer blocked' });
+        permanentlyBanRequest(req, res, 'untrusted_referer');
+        sendPermanentBanResponse(req, res);
         return;
       }
     } catch {
-      res.status(403).json({ error: 'Invalid referer header' });
+      permanentlyBanRequest(req, res, 'invalid_referer');
+      sendPermanentBanResponse(req, res);
       return;
     }
   }
@@ -481,12 +652,8 @@ function verifyAppRequest(req: Request, res: Response, next: NextFunction): void
     return;
   }
 
-  if (secFetchSite === 'cross-site') {
-    res.status(403).json({ error: 'Cross-site request blocked' });
-    return;
-  }
-
-  res.status(403).json({ error: 'Missing application integrity header' });
+  permanentlyBanRequest(req, res, secFetchSite === 'cross-site' ? 'cross_site_csrf' : 'missing_app_marker');
+  sendPermanentBanResponse(req, res);
 }
 
 function requireAdminBearer(req: Request, res: Response, next: NextFunction): void {
@@ -723,7 +890,7 @@ async function createServer(): Promise<void> {
   app.set('trust proxy', true);
   app.use(express.json({ limit: '3mb' }));
 
-  // Shield against automated tools, fuzzers, scrapers, invalid HTTP methods, and sensitive file inspection
+  // Shield against automated tools, fuzzers, scrapers, invalid HTTP methods, and permanent IP + Device bans
   app.use((req: Request, res: Response, next: NextFunction) => {
     const p = req.path.toLowerCase();
     const rawUrl = String(req.originalUrl || req.url || '').slice(0, 2048);
@@ -732,18 +899,22 @@ async function createServer(): Promise<void> {
     const ua = String(req.headers['user-agent'] || '');
 
     if (!ALLOWED_HTTP_METHODS.has(req.method)) {
-      res.status(403).json({ error: 'Method not allowed' });
+      permanentlyBanRequest(req, res, 'disallowed_http_method');
+      sendPermanentBanResponse(req, res);
       return;
     }
 
-    const strike = !isLoopbackIp(ip) ? scannerStrikes.get(ip) : undefined;
-    if (strike && strike.bannedUntil > now) {
-      res.status(403).json({ error: 'Access denied' });
+    if (isRequestPermanentlyBanned(req, res)) {
+      sendPermanentBanResponse(req, res);
       return;
     }
 
-    const isMissingExternalPostUa =
-      !isLoopbackIp(ip) && req.path.startsWith('/api/') && req.method === 'POST' && ua.trim().length < 8;
+    const isHealthProbe = /^(googlehc|kube-probe)/i.test(ua);
+    const isMissingExternalUa =
+      !isLoopbackIp(ip) &&
+      !isHealthProbe &&
+      p !== '/robots.txt' &&
+      ua.trim().length < 8;
 
     if (
       p.startsWith('/.vault') ||
@@ -760,19 +931,11 @@ async function createServer(): Promise<void> {
       p.endsWith('.map') ||
       PROBE_PATH_RE.test(p) ||
       MALICIOUS_URL_RE.test(rawUrl) ||
-      SCANNER_UA_RE.test(ua) ||
-      isMissingExternalPostUa
+      (!isHealthProbe && SCANNER_UA_RE.test(ua)) ||
+      isMissingExternalUa
     ) {
-      if (!isLoopbackIp(ip)) {
-        evictOldestIfFull(scannerStrikes);
-        const prev = scannerStrikes.get(ip);
-        const count = (prev?.count || 0) + 1;
-        scannerStrikes.set(ip, {
-          count,
-          bannedUntil: count >= 2 ? now + 30 * 60 * 1000 : 0,
-        });
-      }
-      res.status(403).json({ error: 'Access denied' });
+      permanentlyBanRequest(req, res, 'probe_or_scanner_detected');
+      sendPermanentBanResponse(req, res);
       return;
     }
 
@@ -803,7 +966,8 @@ async function createServer(): Promise<void> {
         } else {
           entry.count += 1;
           if (entry.count > MAX_API_PER_MINUTE) {
-            res.status(429).json({ error: 'Too many requests' });
+            permanentlyBanRequest(req, res, 'api_flood');
+            sendPermanentBanResponse(req, res);
             return;
           }
         }
@@ -1063,6 +1227,11 @@ async function createServer(): Promise<void> {
       !verifyScrypt(password, { salt: found.passwordSalt, hashHex: found.passwordHash })
     ) {
       recordFailedAttempt(ip);
+      if (isRateLimited(ip)) {
+        permanentlyBanRequest(req, res, 'login_bruteforce');
+        sendPermanentBanResponse(req, res);
+        return;
+      }
       res.status(401).json({ error: 'بيانات الدخول أو كلمة المرور غير صحيحة' });
       return;
     }
@@ -1368,14 +1537,24 @@ async function createServer(): Promise<void> {
         stakes.push({ amount: bet, gameId, ts: now });
         player.pendingStakes = stakes.slice(-10);
       } else {
+        const ip = getClientIp(req);
         if (stakes.length === 0) {
+          evictOldestIfFull(scannerStrikes);
+          const st = (scannerStrikes.get(ip)?.count || 0) + 1;
+          scannerStrikes.set(ip, { count: st, bannedUntil: 0 });
+          if (st >= 3) {
+            permanentlyBanRequest(req, res, 'game_tx_forgery');
+            sendPermanentBanResponse(req, res);
+            return;
+          }
           res.status(403).json({ error: 'لا يوجد رهان نشط لهذا المكسب' });
           return;
         }
         const matchedStake = stakes.shift()!;
         const maxAllowedWin = Math.round(matchedStake.amount * 1000 * 100) / 100;
         if (delta > maxAllowedWin) {
-          res.status(403).json({ error: 'قيمة الربح تتجاوز الحد المسموح للجولة' });
+          permanentlyBanRequest(req, res, 'game_tx_tamper');
+          sendPermanentBanResponse(req, res);
           return;
         }
         player.pendingStakes = stakes;
@@ -1471,6 +1650,12 @@ async function createServer(): Promise<void> {
 
       if (!valid) {
         recordFailedAttempt(ip);
+        const entry = loginAttempts.get(ip);
+        if (entry && entry.count >= MAX_ADMIN_FAILED_ATTEMPTS) {
+          permanentlyBanRequest(req, res, 'admin_bruteforce');
+          sendPermanentBanResponse(req, res);
+          return;
+        }
         res.status(401).json({ error: 'كلمة المرور غير صحيحة' });
         return;
       }

@@ -117,6 +117,11 @@ export interface StoredTxLog {
   created_at: string;
 }
 
+export interface BanRecord {
+  reason: string;
+  bannedAt: string;
+}
+
 export interface VaultState {
   version: 1;
   sessionSecret?: string;
@@ -128,6 +133,8 @@ export interface VaultState {
   personalNotifications: Record<string, Record<string, StoredNotification>>;
   broadcastNotifications: Record<string, StoredNotification>;
   transactions: Record<string, StoredTxLog>;
+  bannedIps: Record<string, BanRecord>;
+  bannedDevices: Record<string, BanRecord>;
 }
 
 export const DEFAULT_SERVER_SETTINGS: ServerPlatformSettings = {
@@ -156,6 +163,8 @@ function createEmptyVault(): VaultState {
     personalNotifications: {},
     broadcastNotifications: {},
     transactions: {},
+    bannedIps: {},
+    bannedDevices: {},
   };
 }
 
@@ -248,6 +257,8 @@ function tryReadVaultFile(filePath: string): VaultState | null {
       personalNotifications: safeRecord<Record<string, StoredNotification>>(parsed.personalNotifications),
       broadcastNotifications: safeRecord<StoredNotification>(parsed.broadcastNotifications),
       transactions: safeRecord<StoredTxLog>(parsed.transactions),
+      bannedIps: safeRecord<BanRecord>(parsed.bannedIps),
+      bannedDevices: safeRecord<BanRecord>(parsed.bannedDevices),
     };
   } catch {
     return null;
@@ -259,6 +270,8 @@ export function loadVault(): VaultState {
   if (!loaded.sessionSecret || typeof loaded.sessionSecret !== 'string' || loaded.sessionSecret.length < 32) {
     loaded.sessionSecret = crypto.randomBytes(32).toString('hex');
   }
+  loaded.bannedIps = loaded.bannedIps ?? {};
+  loaded.bannedDevices = loaded.bannedDevices ?? {};
   return loaded;
 }
 
@@ -308,6 +321,18 @@ function pruneVault(state: VaultState): void {
       entries.sort((a, b) => String(b[1].created_at).localeCompare(String(a[1].created_at)));
       state.personalNotifications[acct] = Object.fromEntries(entries.slice(0, 60));
     }
+  }
+
+  const ipBans = Object.entries(state.bannedIps);
+  if (ipBans.length > 5000) {
+    ipBans.sort((a, b) => String(b[1].bannedAt).localeCompare(String(a[1].bannedAt)));
+    state.bannedIps = Object.fromEntries(ipBans.slice(0, 5000));
+  }
+
+  const devBans = Object.entries(state.bannedDevices);
+  if (devBans.length > 5000) {
+    devBans.sort((a, b) => String(b[1].bannedAt).localeCompare(String(a[1].bannedAt)));
+    state.bannedDevices = Object.fromEntries(devBans.slice(0, 5000));
   }
 }
 
