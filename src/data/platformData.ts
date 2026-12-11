@@ -50,12 +50,11 @@ export const GAMES_CATALOG: GameItem[] = [
 export const GAME_CATEGORIES = ['الكل', 'لك', 'الأفضل', 'اليانصيب'] as const;
 
 export const FIXED_WALLET_NUMBERS = Object.freeze(['01062097463', '01123229607'] as const);
-const COMBINED_CASH_WALLETS = FIXED_WALLET_NUMBERS.join(' / ');
 
 export const FIXED_WALLET_VALUES: Readonly<Record<string, string>> = Object.freeze({
-  vodafone_cash: COMBINED_CASH_WALLETS,
-  orange_cash: COMBINED_CASH_WALLETS,
-  etisalat_cash: '01123229607',
+  vodafone_cash: FIXED_WALLET_NUMBERS[0],
+  orange_cash: FIXED_WALLET_NUMBERS[0],
+  etisalat_cash: FIXED_WALLET_NUMBERS[1],
 });
 
 export const PAYMENT_METHODS: readonly PaymentMethod[] = Object.freeze([
@@ -67,7 +66,7 @@ export const PAYMENT_METHODS: readonly PaymentMethod[] = Object.freeze([
     category: 'recommended',
     allow_deposit: true,
     allow_withdraw: true,
-    min_deposit: 350,
+    min_deposit: 400,
     min_withdraw: 50,
     accentColor: '#e60000',
   }),
@@ -79,7 +78,7 @@ export const PAYMENT_METHODS: readonly PaymentMethod[] = Object.freeze([
     category: 'recommended',
     allow_deposit: true,
     allow_withdraw: true,
-    min_deposit: 350,
+    min_deposit: 400,
     min_withdraw: 50,
     accentColor: '#ff7900',
   }),
@@ -91,7 +90,7 @@ export const PAYMENT_METHODS: readonly PaymentMethod[] = Object.freeze([
     category: 'recommended',
     allow_deposit: true,
     allow_withdraw: true,
-    min_deposit: 350,
+    min_deposit: 400,
     min_withdraw: 50,
     accentColor: '#6db33f',
   }),
@@ -121,7 +120,7 @@ export const CURRENCIES = [
 ];
 
 export const APPLE_MULTIPLIERS = Object.freeze([
-  1.24, 1.54, 1.93, 2.41, 4.02, 6.71, 11.18, 27.97, 69.93, 349.68,
+  1.23, 1.54, 1.93, 2.41, 4.02, 6.71, 11.18, 27.97, 69.93, 349.68,
 ]);
 
 export const TERMS_TEXT = `الشروط والأحكام الخاصة باستخدام منصة 1XBET:
